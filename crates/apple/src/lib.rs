@@ -2,8 +2,17 @@
 //! catalogue and library APIs, lyrics, and the web player's stream source and license endpoint.
 //! Tokens are never printed, logged or written anywhere but the token cache.
 
+mod api;
 mod client;
 pub mod models;
+mod pages;
+mod ttml;
+mod wire;
 
+#[cfg(test)]
+mod tests;
+
+pub use api::artwork_url;
 pub use client::*;
 pub use models::*;
+pub use ttml::parse_ttml;

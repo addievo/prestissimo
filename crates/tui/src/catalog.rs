@@ -1,0 +1,410 @@
+//! What the TUI browses: the user's library behind [`Catalog`] (the real implementation is
+//! `am_library::Library`, wired at integration), plus [`FakeCatalog`], an in-memory catalogue for
+//! tests and the demo library (`AM_DEMO=1`).
+
+use crate::rng::Rng;
+use am_apple::{Album, Playlist, Song};
+use anyhow::Result;
+use std::collections::HashMap;
+
+/// The local library plus catalogue search. Every call is local and fast (SQLite or memory): the
+/// UI calls these on its own thread, so an implementation must never wait on the network here.
+pub trait Catalog {
+    /// Library songs matching every word of `query` (case-insensitive), at most `limit`.
+    fn search_local(&self, query: &str, limit: usize) -> Result<Vec<Song>>;
+    /// A page of all library songs, sorted by name.
+    fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>>;
+    fn song_count(&self) -> Result<usize>;
+    /// A page of library albums, sorted by name.
+    fn albums(&self, offset: usize, limit: usize) -> Result<Vec<Album>>;
+    /// An album's songs in disc and track order.
+    fn album_songs(&self, album: &Album) -> Result<Vec<Song>>;
+    fn playlists(&self) -> Result<Vec<Playlist>>;
+    fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>>;
+}
+
+impl<T: Catalog + ?Sized> Catalog for Box<T> {
+    fn search_local(&self, query: &str, limit: usize) -> Result<Vec<Song>> {
+        (**self).search_local(query, limit)
+    }
+    fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
+        (**self).songs(offset, limit)
+    }
+    fn song_count(&self) -> Result<usize> {
+        (**self).song_count()
+    }
+    fn albums(&self, offset: usize, limit: usize) -> Result<Vec<Album>> {
+        (**self).albums(offset, limit)
+    }
+    fn album_songs(&self, album: &Album) -> Result<Vec<Song>> {
+        (**self).album_songs(album)
+    }
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        (**self).playlists()
+    }
+    fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>> {
+        (**self).playlist_songs(playlist)
+    }
+}
+
+/// An in-memory library. Search scans one contiguous lowercased text (a few MB for 50,000 songs)
+/// with the most selective query word, so a keystroke costs a millisecond or two.
+#[derive(Default)]
+pub struct FakeCatalog {
+    /// Sorted by name.
+    songs: Vec<Song>,
+    /// Per song, lowercased `name US artist US album LF`; `starts` has one extra end offset.
+    text: String,
+    starts: Vec<usize>,
+    /// Sorted by name.
+    albums: Vec<Album>,
+    album_tracks: Vec<Vec<usize>>,
+    album_by_id: HashMap<String, usize>,
+    playlists: Vec<Playlist>,
+    playlist_tracks: Vec<Vec<usize>>,
+}
+
+const FIELD_SEP: char = '\u{1f}';
+
+impl FakeCatalog {
+    pub fn empty() -> Self {
+        Self::new(Vec::new())
+    }
+
+    /// A library of these songs; albums are derived by album name and album artist.
+    pub fn new(mut songs: Vec<Song>) -> Self {
+        songs.sort_by_cached_key(|s| s.name.to_lowercase());
+        let mut text = String::with_capacity(songs.len() * 48);
+        let mut starts = Vec::with_capacity(songs.len() + 1);
+        for s in &songs {
+            starts.push(text.len());
+            for (i, field) in [&s.name, &s.artist, &s.album].into_iter().enumerate() {
+                if i > 0 {
+                    text.push(FIELD_SEP);
+                }
+                for c in field.chars().filter(|c| !c.is_control()) {
+                    text.extend(c.to_lowercase());
+                }
+            }
+            text.push('\n');
+        }
+        starts.push(text.len());
+
+        let mut key_to_album: HashMap<(String, String), usize> = HashMap::new();
+        let mut albums: Vec<Album> = Vec::new();
+        let mut tracks: Vec<Vec<usize>> = Vec::new();
+        for (i, s) in songs.iter().enumerate() {
+            let artist = s.album_artist.clone().unwrap_or_else(|| s.artist.clone());
+            let a = *key_to_album.entry((s.album.clone(), artist.clone())).or_insert_with(|| {
+                albums.push(Album {
+                    catalog_id: None,
+                    library_id: Some(format!("l.{:07}", albums.len())),
+                    name: s.album.clone(),
+                    artist,
+                    year: s.year,
+                    track_count: Some(0),
+                    artwork: None,
+                    date_added: s.date_added.clone(),
+                });
+                tracks.push(Vec::new());
+                albums.len() - 1
+            });
+            tracks[a].push(i);
+        }
+        for (album, t) in albums.iter_mut().zip(tracks.iter_mut()) {
+            t.sort_by_key(|&i| (songs[i].disc_number.unwrap_or(1), songs[i].track_number.unwrap_or(0), i));
+            album.track_count = Some(t.len() as u32);
+        }
+        let mut order: Vec<usize> = (0..albums.len()).collect();
+        order.sort_by_cached_key(|&a| albums[a].name.to_lowercase());
+        let mut sorted_albums = Vec::with_capacity(albums.len());
+        let mut sorted_tracks = Vec::with_capacity(albums.len());
+        for a in order {
+            sorted_albums.push(std::mem::take(&mut albums[a]));
+            sorted_tracks.push(std::mem::take(&mut tracks[a]));
+        }
+        let album_by_id = sorted_albums
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.library_id.clone().map(|id| (id, i)))
+            .collect();
+        FakeCatalog {
+            songs,
+            text,
+            starts,
+            albums: sorted_albums,
+            album_tracks: sorted_tracks,
+            album_by_id,
+            playlists: Vec::new(),
+            playlist_tracks: Vec::new(),
+        }
+    }
+
+    /// Adds a playlist of the songs at these indices (into [`FakeCatalog::all_songs`]).
+    pub fn with_playlist(mut self, mut playlist: Playlist, songs: Vec<usize>) -> Self {
+        if playlist.library_id.is_none() {
+            playlist.library_id = Some(format!("p.{:05}", self.playlists.len()));
+        }
+        let songs: Vec<usize> = songs.into_iter().filter(|&i| i < self.songs.len()).collect();
+        playlist.track_count = Some(songs.len() as u32);
+        self.playlists.push(playlist);
+        self.playlist_tracks.push(songs);
+        self
+    }
+
+    /// All songs, sorted by name (the order `songs` pages through).
+    pub fn all_songs(&self) -> &[Song] {
+        &self.songs
+    }
+
+    /// A generated library of `n` songs in albums of 8 to 16 tracks, about one song in 23 not
+    /// playable from the catalogue, and two dozen playlists. Deterministic.
+    pub fn demo(n: usize) -> Self {
+        const ADJ: [&str; 32] = [
+            "Midnight", "Golden", "Electric", "Silver", "Broken", "Velvet", "Neon", "Quiet", "Wild",
+            "Crystal", "Hollow", "Burning", "Paper", "Summer", "Winter", "Lonely", "Distant", "Fading",
+            "Endless", "Secret", "Northern", "Restless", "Sacred", "Hidden", "Purple", "Electric Blue",
+            "Lucky", "Little", "Glass", "Static", "Sweet", "Last",
+        ];
+        const NOUN: [&str; 32] = [
+            "River", "Heart", "City", "Dreams", "Fire", "Sky", "Road", "Ocean", "Light", "Garden",
+            "Echo", "Mirror", "Shadow", "Train", "Rain", "Stars", "Highway", "Letters", "Waves",
+            "Thunder", "Morning", "Summer", "Lights", "Machine", "Kingdom", "Satellite", "Avenue",
+            "Horizon", "Heartbeat", "Island", "Coastline", "Parade",
+        ];
+        const FIRST: [&str; 16] = [
+            "Ava", "Leo", "Maya", "Noah", "Zoe", "Kai", "Iris", "Theo", "Luna", "Ezra", "Nina", "Owen",
+            "Ruby", "Finn", "Cleo", "Jude",
+        ];
+        const LAST: [&str; 16] = [
+            "Hart", "Vale", "Stone", "Reyes", "Black", "Moreau", "Quinn", "Okafor", "Lind", "Sato",
+            "Novak", "Price", "Rivers", "Kaur", "Webb", "Silva",
+        ];
+        const GENRES: [&str; 8] = ["Pop", "Rock", "Alternative", "Electronic", "Hip-Hop", "Jazz", "Indie", "Soul"];
+        const SUFFIX: [&str; 6] = ["", "", "", " (Live)", " (Acoustic)", " II"];
+
+        let mut rng = Rng::new(0xA11CE);
+        let mut songs = Vec::with_capacity(n);
+        let mut album_no = 0usize;
+        while songs.len() < n {
+            let artist = if rng.below(3) == 0 {
+                format!("The {} {}", ADJ[rng.below(ADJ.len())], NOUN[rng.below(NOUN.len())])
+            } else {
+                format!("{} {}", FIRST[rng.below(FIRST.len())], LAST[rng.below(LAST.len())])
+            };
+            let album = format!("{} {} Vol. {}", ADJ[rng.below(ADJ.len())], NOUN[rng.below(NOUN.len())], album_no % 9 + 1);
+            let year = 1965 + rng.below(61) as u16;
+            let genre = GENRES[rng.below(GENRES.len())];
+            let tracks = 8 + rng.below(9);
+            for t in 0..tracks {
+                if songs.len() == n {
+                    break;
+                }
+                let i = songs.len();
+                let name = format!(
+                    "{} {}{}",
+                    ADJ[rng.below(ADJ.len())],
+                    NOUN[rng.below(NOUN.len())],
+                    SUFFIX[rng.below(SUFFIX.len())]
+                );
+                songs.push(Song {
+                    catalog_id: (i % 23 != 22).then(|| format!("{}", 1_000_000_000u64 + i as u64)),
+                    library_id: Some(format!("i.{i:08}")),
+                    name,
+                    artist: artist.clone(),
+                    album: album.clone(),
+                    album_artist: Some(artist.clone()),
+                    duration_ms: 95_000 + rng.below(260_000) as u32,
+                    track_number: Some(t as u32 + 1),
+                    disc_number: Some(1),
+                    year: Some(year),
+                    genre: Some(genre.to_string()),
+                    artwork: None,
+                    explicit: rng.below(10) == 0,
+                    date_added: None,
+                });
+            }
+            album_no += 1;
+        }
+        let mut cat = FakeCatalog::new(songs);
+        const PLAYLISTS: [&str; 24] = [
+            "Favourites", "Workout", "Focus", "Road Trip", "Late Night", "Sunday Morning", "Dinner",
+            "Throwbacks", "Chill", "Party", "Rainy Day", "Running", "Coding", "Summer 2024",
+            "Summer 2025", "Summer 2026", "Acoustic", "Live Sets", "Deep Cuts", "Discovery",
+            "Commute", "Sleep", "Covers", "Everything",
+        ];
+        let total = cat.songs.len();
+        for (p, name) in PLAYLISTS.iter().enumerate() {
+            if total == 0 {
+                break;
+            }
+            let len = if *name == "Everything" { total } else { (25 + rng.below(1500)).min(total) };
+            let picks: Vec<usize> = if len == total { (0..total).collect() } else { (0..len).map(|_| rng.below(total)).collect() };
+            cat = cat.with_playlist(
+                Playlist {
+                    library_id: Some(format!("p.demo{p:03}")),
+                    name: name.to_string(),
+                    curator: Some("You".into()),
+                    can_edit: true,
+                    ..Playlist::default()
+                },
+                picks,
+            );
+        }
+        cat
+    }
+
+    fn song_text(&self, i: usize) -> &str {
+        &self.text[self.starts[i]..self.starts[i + 1]]
+    }
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| !c.is_control()).flat_map(char::to_lowercase).collect::<String>())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+impl Catalog for FakeCatalog {
+    fn search_local(&self, query: &str, limit: usize) -> Result<Vec<Song>> {
+        let words = query_words(query);
+        let Some(needle) = words.iter().max_by_key(|w| w.len()) else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        let mut from = 0;
+        while out.len() < limit {
+            let Some(hit) = self.text[from..].find(needle.as_str()) else { break };
+            let at = from + hit;
+            let i = self.starts.partition_point(|&s| s <= at) - 1;
+            let text = self.song_text(i);
+            if words.iter().all(|w| std::ptr::eq(w, needle) || text.contains(w.as_str())) {
+                out.push(self.songs[i].clone());
+            }
+            from = self.starts[i + 1];
+        }
+        Ok(out)
+    }
+
+    fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
+        let start = offset.min(self.songs.len());
+        let end = start.saturating_add(limit).min(self.songs.len());
+        Ok(self.songs[start..end].to_vec())
+    }
+
+    fn song_count(&self) -> Result<usize> {
+        Ok(self.songs.len())
+    }
+
+    fn albums(&self, offset: usize, limit: usize) -> Result<Vec<Album>> {
+        let start = offset.min(self.albums.len());
+        let end = start.saturating_add(limit).min(self.albums.len());
+        Ok(self.albums[start..end].to_vec())
+    }
+
+    fn album_songs(&self, album: &Album) -> Result<Vec<Song>> {
+        let found = album
+            .library_id
+            .as_ref()
+            .and_then(|id| self.album_by_id.get(id).copied())
+            .or_else(|| self.albums.iter().position(|a| a.name == album.name && a.artist == album.artist));
+        Ok(found.map(|a| self.album_tracks[a].iter().map(|&i| self.songs[i].clone()).collect()).unwrap_or_default())
+    }
+
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        Ok(self.playlists.clone())
+    }
+
+    fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>> {
+        let found = self
+            .playlists
+            .iter()
+            .position(|p| p.library_id.is_some() && p.library_id == playlist.library_id)
+            .or_else(|| self.playlists.iter().position(|p| p.name == playlist.name));
+        Ok(found.map(|p| self.playlist_tracks[p].iter().map(|&i| self.songs[i].clone()).collect()).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn song(name: &str, artist: &str, album: &str, track: u32) -> Song {
+        Song {
+            catalog_id: Some(format!("{name}-{track}")),
+            name: name.into(),
+            artist: artist.into(),
+            album: album.into(),
+            track_number: Some(track),
+            ..Song::default()
+        }
+    }
+
+    #[test]
+    fn search_matches_every_word_case_insensitively_across_fields() {
+        let c = FakeCatalog::new(vec![
+            song("Help!", "The Beatles", "Help!", 1),
+            song("Yesterday", "The Beatles", "Help!", 13),
+            song("Helpless", "Neil Young", "Deja Vu", 3),
+            song("Ünder Pressure", "Queen", "Hot Space", 11),
+        ]);
+        let names = |q: &str| c.search_local(q, 10).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names("help"), ["Help!", "Helpless", "Yesterday"]);
+        assert_eq!(names("beatles HELP"), ["Help!", "Yesterday"]);
+        assert_eq!(names("neil help"), ["Helpless"]);
+        assert_eq!(names("ünder"), ["Ünder Pressure"]);
+        assert!(names("   ").is_empty());
+        assert!(names("zzz").is_empty());
+        // A field separator never lets a query match across two fields or two songs.
+        assert!(names("help!the").is_empty());
+        assert_eq!(c.search_local("e", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn songs_page_by_name_and_albums_group_tracks_in_order() {
+        let c = FakeCatalog::new(vec![
+            song("b", "X", "Alpha", 2),
+            song("a", "X", "Alpha", 1),
+            song("c", "Y", "Beta", 1),
+        ]);
+        assert_eq!(c.song_count().unwrap(), 3);
+        assert_eq!(c.songs(1, 10).unwrap().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        assert!(c.songs(10, 10).unwrap().is_empty());
+        let albums = c.albums(0, 10).unwrap();
+        assert_eq!(albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+        assert_eq!(albums[0].track_count, Some(2));
+        let tracks = c.album_songs(&albums[0]).unwrap();
+        assert_eq!(tracks.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn demo_library_of_50k_builds_and_searches_within_budget() {
+        let t = Instant::now();
+        let c = FakeCatalog::demo(50_000);
+        let built = t.elapsed();
+        assert_eq!(c.song_count().unwrap(), 50_000);
+        assert!(c.all_songs().iter().any(|s| s.catalog_id.is_none()));
+        assert!(c.playlists().unwrap().len() >= 20);
+        assert!(built < Duration::from_millis(1500), "demo build took {built:?}");
+
+        // A one-letter query that matches nearly every song, a miss that scans all, and the real
+        // worst case: a common longest word with a rare second one ("the zz", "heart qqq"), where
+        // every hit of the common word is checked against the rare one and the 500 cap is never
+        // reached.
+        let mut times = Vec::new();
+        for q in ["e", "midnight river", "zzzz", "the", "golden heart vol", "the zz", "heart qqq", "vol zz"] {
+            let t = Instant::now();
+            let r = c.search_local(q, 500).unwrap();
+            let took = t.elapsed();
+            times.push((took, q));
+            assert!(r.len() <= 500);
+        }
+        let common_hits = c.text.matches("vol").count();
+        assert!(common_hits > 40_000, "\"vol\" is in nearly every song: {common_hits}");
+        assert!(c.search_local("vol zz", 500).unwrap().is_empty());
+        let (worst, q) = times.iter().max().unwrap();
+        eprintln!("search over 50,000 songs: worst {worst:?} for {q:?}; all {times:?}");
+        assert!(*worst < Duration::from_millis(12), "search over 50,000 songs took {worst:?} for {q:?}");
+    }
+}

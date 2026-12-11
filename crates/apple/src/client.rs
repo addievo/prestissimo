@@ -5,7 +5,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const ORIGIN: &str = "https://music.apple.com";
 const API: &str = "https://amp-api.music.apple.com";
@@ -28,6 +30,68 @@ pub struct Client {
     dev: String,
     user: String,
     pub storefront: String,
+    /// State every clone of this client shares (clones fetch pages on worker threads).
+    pub(crate) shared: Arc<Shared>,
+}
+
+/// Longest `Retry-After` honoured on HTTP 429, in seconds.
+const MAX_RETRY_AFTER_SECS: u64 = 10;
+
+/// What the clones of one [`Client`] learn about the API together.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    epoch: Instant,
+    /// Milliseconds after `epoch` before which no request starts: set by a throttled (429)
+    /// request so the other page workers back off with it instead of hammering the API.
+    pause_until_ms: AtomicU64,
+    /// Set once `syncedLyrics` answered 400: this storefront does not serve it.
+    pub(crate) no_synced_lyrics: AtomicBool,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Shared {
+        Shared { epoch: Instant::now(), pause_until_ms: AtomicU64::new(0), no_synced_lyrics: AtomicBool::new(false) }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Holds every request back for `wait` from now (a longer pause already set is kept).
+    pub(crate) fn pause_for(&self, wait: Duration) {
+        self.pause_until_ms.fetch_max(self.now_ms() + wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Sleeps until no pause is in force (returns at once when none is).
+    pub(crate) fn wait_out_pause(&self) {
+        loop {
+            let (until, now) = (self.pause_until_ms.load(Ordering::Relaxed), self.now_ms());
+            if until <= now {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(until - now));
+        }
+    }
+}
+
+/// How long to wait before retry number `attempt` (1-based) of a request that answered
+/// `status` (None: a transport error), or None to give up. 429 waits for `Retry-After`
+/// (1 to 10 s) or backs off 1, 2, 4 s; 5xx and transport errors retry after 0.5 s and 1 s.
+pub(crate) fn retry_wait(status: Option<u16>, attempt: u32, retry_after: Option<u64>) -> Option<Duration> {
+    match status {
+        Some(429) if attempt <= 3 => Some(match retry_after {
+            Some(secs) => Duration::from_secs(secs.clamp(1, MAX_RETRY_AFTER_SECS)),
+            None => Duration::from_secs(1 << (attempt - 1)),
+        }),
+        Some(s) if s < 500 => None,
+        _ if attempt <= 2 => Some(Duration::from_millis(250 << attempt)),
+        _ => None,
+    }
+}
+
+/// A `Retry-After` header in seconds; the HTTP-date form is not used by Apple and is ignored.
+pub(crate) fn parse_retry_after(v: &str) -> Option<u64> {
+    v.trim().parse().ok()
 }
 
 /// `%APPDATA%\amtui` (settings, the user token) and `%LOCALAPPDATA%\amtui` (caches).
@@ -54,7 +118,7 @@ impl Client {
             .build()
             .into();
         let dev = dev_token(&http)?;
-        let mut c = Client { http, dev, user, storefront: String::new() };
+        let mut c = Client { http, dev, user, storefront: String::new(), shared: Arc::new(Shared::new()) };
         c.storefront = c.api_get("/v1/me/storefront", &[])?["data"][0]["id"]
             .as_str()
             .ok_or_else(|| anyhow!("no storefront"))?
@@ -80,17 +144,58 @@ impl Client {
     }
 
     pub fn api_get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let (status, body) = self.api_body(path, query)?;
+        if status != 200 {
+            bail!("GET {path}: HTTP {status}: {}", clip(&body, 200));
+        }
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// One authenticated GET of an API path: the status and the body, whatever the status.
+    pub(crate) fn api_body(&self, path: &str, query: &[(&str, &str)]) -> Result<(u16, String)> {
+        self.api_reply(path, query).map(|(status, body, _)| (status, body))
+    }
+
+    /// One authenticated GET: the status, the body and the `Retry-After` seconds, if any.
+    fn api_reply(&self, path: &str, query: &[(&str, &str)]) -> Result<(u16, String, Option<u64>)> {
         let mut req = self.authed(self.http.get(&format!("{API}{path}")));
         for (k, v) in query {
             req = req.query(*k, *v);
         }
         let mut resp = req.call().with_context(|| format!("GET {path}"))?;
         let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
         let body = resp.body_mut().with_config().limit(64 << 20).read_to_string()?;
-        if status != 200 {
-            bail!("GET {path}: HTTP {status}: {}", clip(&body, 200));
+        Ok((status, body, retry_after))
+    }
+
+    /// GET with retries (see [`retry_wait`]) on transport errors, 429 and 5xx. A 429 pauses
+    /// every clone of this client, so concurrent page workers back off together.
+    /// `Ok(None)` for 404 and 204 (nothing there); an error for any other non-200 status.
+    pub(crate) fn api_text(&self, path: &str, query: &[(&str, &str)]) -> Result<Option<String>> {
+        let mut attempt = 0u32;
+        loop {
+            self.shared.wait_out_pause();
+            let r = self.api_reply(path, query);
+            attempt += 1;
+            let (status, retry_after) = match &r {
+                Ok((s, _, ra)) => (Some(*s), *ra),
+                Err(_) => (None, None),
+            };
+            let Some(wait) = retry_wait(status, attempt, retry_after) else {
+                let (status, body, _) = r?;
+                return match status {
+                    200 => Ok(Some(body)),
+                    204 | 404 => Ok(None),
+                    _ => bail!("GET {path}: HTTP {status}: {}", clip(&body, 200)),
+                };
+            };
+            if status == Some(429) {
+                self.shared.pause_for(wait);
+            } else {
+                std::thread::sleep(wait);
+            }
         }
-        Ok(serde_json::from_str(&body)?)
     }
 
     /// The first catalogue song for a search term: (id, "Artist - Title").
