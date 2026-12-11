@@ -49,3 +49,8 @@ pub fn render_devices() -> Result<Vec<(String, String, bool)>> {
         Ok(out)
     }
 }
+
+/// Whether Windows has a default speaker or headphone output right now.
+pub fn output_available() -> bool {
+    Meter::open().is_ok()
+}

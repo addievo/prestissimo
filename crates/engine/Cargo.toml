@@ -6,6 +6,7 @@ version.workspace = true
 [dependencies]
 am-apple = { path = "../apple" }
 am-media = { path = "../media" }
+am-protocol = { path = "../protocol" }
 anyhow = "1"
 base64 = "0.22"
 serde_json = "1"

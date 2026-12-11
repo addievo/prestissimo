@@ -24,6 +24,12 @@ pub struct Drm {
     pub cdm: IMFContentDecryptionModule,
 }
 
+// SAFETY: the content decryption module is a free-threaded Media Foundation object and every
+// engine thread joins the multithreaded apartment (`ensure_com`) before touching it, so worker
+// threads may license keys on it concurrently with playback.
+unsafe impl Send for Drm {}
+unsafe impl Sync for Drm {}
+
 /// A licensed key: keep it alive while its track plays.
 pub struct License {
     pub session: IMFContentDecryptionModuleSession,

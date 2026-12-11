@@ -1,12 +1,16 @@
 //! am-engine: plays Apple Music natively through Windows' PlayReady (no browser engine).
 //!
-//! Usage: am-engine play <catalogue song id | search terms> [--volume 0.25] [--seconds 20]
+//! Usage:
+//!   am-engine serve                      (driven by the am TUI over stdin/stdout)
+//!   am-engine play <song id | search terms> [--volume 0.25] [--seconds 20]
+//!   am-engine devices
 
 use am_apple as apple;
 mod drm;
 mod hls;
 mod meter;
 mod player;
+mod serve;
 
 use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
@@ -20,6 +24,9 @@ fn main() -> Result<()> {
     };
     let volume = flag(&mut args, "--volume").and_then(|v| v.parse().ok()).unwrap_or(0.25f64).clamp(0.0, 1.0);
     let limit = flag(&mut args, "--seconds").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs);
+    if args.first().map(String::as_str) == Some("serve") {
+        return serve::serve();
+    }
     if args.first().map(String::as_str) == Some("devices") {
         for (name, desc, default) in meter::render_devices()? {
             println!("{} {name}  [{desc}]", if default { "*" } else { " " });
@@ -57,14 +64,6 @@ fn main() -> Result<()> {
         client.storefront
     );
 
-    let timings = player::play(&client, &drm, &id, &player::Options { volume, limit })?;
-    eprintln!(
-        "track start: lookup {} ms, license {} ms, first bytes {} ms, engine {} ms, first audio {}",
-        timings.lookup.as_millis(),
-        timings.license.as_millis(),
-        timings.first_bytes.as_millis(),
-        timings.engine_ready.as_millis(),
-        timings.first_audio.map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "never".into())
-    );
+    player::play_once(&client, &drm, &id, volume, limit)?;
     Ok(())
 }
