@@ -12,11 +12,12 @@ name = "am"
 path = "src/main.rs"
 
 [features]
-# Start with the generated demo library instead of the (not yet wired) real one.
+# Start with the generated 50,000-song demo library instead of the real one.
 demo = []
 
 [dependencies]
 am-apple = { path = "../apple" }
+am-library = { path = "../library" }
 am-protocol = { path = "../protocol" }
 anyhow = "1"
 crossterm = "0.29"

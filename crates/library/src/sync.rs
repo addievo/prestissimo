@@ -45,6 +45,49 @@ pub fn album_key(title: &str, artist: &str, out: &mut String) {
     fold_into(artist, out);
 }
 
+/// Playlists whose tracks are fetched at the same time.
+const PLAYLIST_WORKERS: usize = 3;
+
+/// The tracks of every playlist, in playlist order, `PLAYLIST_WORKERS` at a time. The first
+/// failure (in playlist order) fails the whole fetch; workers stop taking new playlists once
+/// one has failed.
+fn playlist_tracks(source: &dyn LibrarySource, playlists: &[Playlist]) -> Result<Vec<Vec<Song>>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let n = playlists.len();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<Result<Vec<Song>>>>> = Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|s| {
+        for _ in 0..PLAYLIST_WORKERS.min(n) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n || failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let p = &playlists[i];
+                let r = source
+                    .playlist_tracks(p)
+                    .with_context(|| format!("fetching the tracks of playlist \"{}\"", p.name));
+                if r.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+            });
+        }
+    });
+    let results = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(n);
+    for r in results {
+        match r {
+            Some(r) => out.push(r?),
+            // Skipped after an earlier failure, which the loop has already returned.
+            None => anyhow::bail!("a playlist fetch was skipped after a failure"),
+        }
+    }
+    Ok(out)
+}
+
 pub fn sync(
     conn: &mut Connection,
     source: &dyn LibrarySource,
@@ -52,31 +95,30 @@ pub fn sync(
 ) -> Result<SyncStats> {
     let started = Instant::now();
 
-    progress(SyncProgress { stage: STAGE_SONGS, done: 0, total: None });
-    let songs = source
-        .songs(&mut |done, total| progress(SyncProgress { stage: STAGE_SONGS, done, total }))
-        .context("fetching the library songs")?;
+    // Apple answers each library page in about a second, so the collections are fetched at
+    // once: songs here (its progress callback stays on this thread), albums and playlists (with
+    // their tracks, a few playlists at a time) on scoped threads. Progress is reported in the
+    // same stage order as a sequential fetch.
+    let (songs, albums, (playlists, tracks)) = std::thread::scope(|s| -> Result<_> {
+        let albums = s.spawn(|| source.albums().context("fetching the library albums"));
+        let playlists = s.spawn(|| -> Result<(Vec<Playlist>, Vec<Vec<Song>>)> {
+            let playlists = source.playlists().context("fetching the library playlists")?;
+            let tracks = playlist_tracks(source, &playlists)?;
+            Ok((playlists, tracks))
+        });
+        progress(SyncProgress { stage: STAGE_SONGS, done: 0, total: None });
+        let songs = source
+            .songs(&mut |done, total| progress(SyncProgress { stage: STAGE_SONGS, done, total }))
+            .context("fetching the library songs");
+        let albums = albums.join().map_err(|_| anyhow::anyhow!("the album fetch panicked"))?;
+        let playlists = playlists.join().map_err(|_| anyhow::anyhow!("the playlist fetch panicked"))?;
+        Ok((songs?, albums?, playlists?))
+    })?;
     let n = songs.len();
     progress(SyncProgress { stage: STAGE_SONGS, done: n, total: Some(n) });
-
-    progress(SyncProgress { stage: STAGE_ALBUMS, done: 0, total: None });
-    let albums = source.albums().context("fetching the library albums")?;
     progress(SyncProgress { stage: STAGE_ALBUMS, done: albums.len(), total: Some(albums.len()) });
-
-    progress(SyncProgress { stage: STAGE_PLAYLISTS, done: 0, total: None });
-    let playlists = source.playlists().context("fetching the library playlists")?;
     let np = playlists.len();
     progress(SyncProgress { stage: STAGE_PLAYLISTS, done: np, total: Some(np) });
-
-    let mut tracks = Vec::with_capacity(np);
-    for (i, playlist) in playlists.iter().enumerate() {
-        progress(SyncProgress { stage: STAGE_PLAYLIST_TRACKS, done: i, total: Some(np) });
-        tracks.push(
-            source
-                .playlist_tracks(playlist)
-                .with_context(|| format!("fetching the tracks of playlist \"{}\"", playlist.name))?,
-        );
-    }
     progress(SyncProgress { stage: STAGE_PLAYLIST_TRACKS, done: np, total: Some(np) });
 
     let plan = Plan::new(&songs, &albums);

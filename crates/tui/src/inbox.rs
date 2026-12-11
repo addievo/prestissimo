@@ -1,0 +1,88 @@
+//! Results from background work (library sync, lyrics) delivered to the UI loop.
+//!
+//! A [`Notifier`] lives on the background threads: each [`Notifier::send`] queues an [`Update`]
+//! and wakes the loop through the same waker the engine link uses, so the loop stays
+//! event-driven (no polling timer for background work). The app drains its [`Inbox`] once per
+//! loop pass ([`crate::App::poll_inbox`]).
+
+use crate::engine::Waker;
+use am_apple::LyricLine;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug)]
+pub enum Update {
+    /// The library changed (a sync committed): lists reload; the message goes to the status line.
+    LibraryChanged(String),
+    /// Lyrics for a song; empty when it has none.
+    Lyrics { catalog_id: String, lines: Vec<LyricLine> },
+    /// A status line message (sync progress, a background failure).
+    Status(String),
+}
+
+type WakeSlot = Arc<Mutex<Option<Waker>>>;
+
+#[derive(Clone)]
+pub struct Notifier {
+    tx: Sender<Update>,
+    wake: WakeSlot,
+}
+
+impl Notifier {
+    /// Queues an update and wakes the UI loop. Silently does nothing once the UI has exited.
+    pub fn send(&self, update: Update) {
+        if self.tx.send(update).is_ok() {
+            if let Some(w) = self.wake.lock().ok().and_then(|g| g.clone()) {
+                w();
+            }
+        }
+    }
+}
+
+pub struct Inbox {
+    rx: Receiver<Update>,
+    wake: WakeSlot,
+}
+
+impl Inbox {
+    /// Points the notifiers at the loop's waker (done by `run_app`).
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(waker);
+        }
+    }
+    pub(crate) fn try_recv(&self) -> Option<Update> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// A connected notifier (for background threads) and inbox (for the app).
+pub fn inbox() -> (Notifier, Inbox) {
+    let (tx, rx) = mpsc::channel();
+    let wake: WakeSlot = Arc::new(Mutex::new(None));
+    (Notifier { tx, wake: wake.clone() }, Inbox { rx, wake })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn send_queues_and_wakes_once_the_waker_is_set() {
+        let (n, inbox) = inbox();
+        n.send(Update::Status("before the loop".into())); // no waker yet: queued, no wake
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        inbox.set_waker(Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }));
+        n.send(Update::LibraryChanged("synced".into()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(inbox.try_recv(), Some(Update::Status(_))));
+        assert!(matches!(inbox.try_recv(), Some(Update::LibraryChanged(_))));
+        assert!(inbox.try_recv().is_none());
+        drop(inbox);
+        n.send(Update::Status("after the UI exited".into())); // must not panic
+    }
+}

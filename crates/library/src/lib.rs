@@ -26,6 +26,7 @@ macro_rules! song_columns_s {
     };
 }
 
+mod apple_source;
 mod codec;
 mod fold;
 mod rank;
@@ -42,7 +43,7 @@ pub use am_apple::{Album, Playlist, Song};
 pub use fold::fold;
 
 /// What a sync reads from. Implemented for `am_apple::Client` by the app; tests use fakes.
-pub trait LibrarySource {
+pub trait LibrarySource: Sync {
     /// Every song in the library. Calls `progress(fetched_so_far, total_if_known)` as pages
     /// arrive.
     fn songs(&self, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<Song>>;

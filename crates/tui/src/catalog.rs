@@ -408,3 +408,31 @@ mod tests {
         assert!(*worst < Duration::from_millis(12), "search over 50,000 songs took {worst:?} for {q:?}");
     }
 }
+
+/// The real catalogue: the local SQLite mirror of the user's library.
+impl Catalog for am_library::Library {
+    fn search_local(&self, query: &str, limit: usize) -> Result<Vec<Song>> {
+        self.search(query, limit)
+    }
+    fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
+        am_library::Library::songs(self, am_library::SongSort::Name, offset, limit)
+    }
+    fn song_count(&self) -> Result<usize> {
+        am_library::Library::song_count(self)
+    }
+    fn albums(&self, offset: usize, limit: usize) -> Result<Vec<Album>> {
+        am_library::Library::albums(self, offset, limit)
+    }
+    fn album_songs(&self, album: &Album) -> Result<Vec<Song>> {
+        am_library::Library::album_songs(self, album)
+    }
+    fn playlists(&self) -> Result<Vec<Playlist>> {
+        am_library::Library::playlists(self)
+    }
+    fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>> {
+        match playlist.library_id.as_deref() {
+            Some(id) => am_library::Library::playlist_songs(self, id),
+            None => Ok(Vec::new()),
+        }
+    }
+}

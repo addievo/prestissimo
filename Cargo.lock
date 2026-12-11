@@ -94,6 +94,7 @@ name = "am-tui"
 version = "0.1.0"
 dependencies = [
  "am-apple",
+ "am-library",
  "am-protocol",
  "anyhow",
  "crossterm",

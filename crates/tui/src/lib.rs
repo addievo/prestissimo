@@ -10,6 +10,7 @@
 pub mod app;
 pub mod catalog;
 pub mod engine;
+pub mod inbox;
 pub mod queue;
 pub mod rng;
 pub mod state;
@@ -18,6 +19,7 @@ pub mod ui;
 pub use app::{App, View};
 pub use catalog::{Catalog, FakeCatalog};
 pub use engine::{EngineLink, ProcessEngine, RecordingEngine};
+pub use inbox::{inbox, Inbox, Notifier, Update};
 pub use state::Saved;
 
 use anyhow::Result;
@@ -55,14 +57,18 @@ pub fn run_app<C: Catalog, E: EngineLink>(mut app: App<C, E>, state_path: &Path)
     let (tx, rx) = mpsc::channel::<Wake>();
     // One wake message per burst of engine events: the loop drains them all at once.
     let pending = Arc::new(AtomicBool::new(false));
-    let engine_wakes = {
+    let waker: engine::Waker = {
         let (tx, pending) = (tx.clone(), pending.clone());
-        app.engine_mut().set_waker(Arc::new(move || {
+        Arc::new(move || {
             if !pending.swap(true, Ordering::AcqRel) {
                 let _ = tx.send(Wake::Engine);
             }
-        }))
+        })
     };
+    if let Some(inbox) = app.inbox_ref() {
+        inbox.set_waker(waker.clone());
+    }
+    let engine_wakes = app.engine_mut().set_waker(waker);
     let mut terminal = ratatui::try_init()?;
     // A paste then arrives as one event (App::handle_paste). The Windows console cannot do this
     // and delivers a paste as key events, which the search box handles as typing.
@@ -125,6 +131,7 @@ where
     loop {
         pending.store(false, Ordering::Release);
         app.poll_engine();
+        app.poll_inbox();
         app.prepare();
         if app.take_dirty() {
             terminal.draw(|f| ui::render(f, app))?;

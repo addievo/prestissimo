@@ -304,6 +304,11 @@ pub struct App<C, E> {
     /// library, from this offset, is appended once the frame is on screen.
     pending_fill: Option<usize>,
     rng: Rng,
+    /// Background results (library sync, lyrics), drained by [`App::poll_inbox`].
+    inbox: Option<crate::inbox::Inbox>,
+    /// Starts a lyrics fetch off the UI thread; the result comes back through the inbox.
+    lyrics_fetcher: Option<Box<dyn FnMut(String)>>,
+    lyrics_requested: Option<String>,
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -332,12 +337,52 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             engine_generation,
             pending_fill: None,
             rng: Rng::from_clock(),
+            inbox: None,
+            lyrics_fetcher: None,
+            lyrics_requested: None,
         };
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
         app.switch_view(saved.view);
         app.search.focused = app.view == View::Search;
         app
+    }
+
+    /// Background results arrive here (see [`crate::inbox`]).
+    pub fn set_inbox(&mut self, inbox: crate::inbox::Inbox) {
+        self.inbox = Some(inbox);
+    }
+
+    /// Called with a catalogue id whenever the lyrics pane needs lyrics it does not have; the
+    /// fetch runs elsewhere and answers with [`crate::inbox::Update::Lyrics`].
+    pub fn set_lyrics_fetcher(&mut self, fetch: impl FnMut(String) + 'static) {
+        self.lyrics_fetcher = Some(Box::new(fetch));
+    }
+
+    pub(crate) fn inbox_ref(&self) -> Option<&crate::inbox::Inbox> {
+        self.inbox.as_ref()
+    }
+
+    /// Applies background results and asks for lyrics the pane is waiting for. Cheap when
+    /// nothing is queued; called once per loop pass.
+    pub fn poll_inbox(&mut self) {
+        while let Some(u) = self.inbox.as_ref().and_then(|i| i.try_recv()) {
+            match u {
+                crate::inbox::Update::LibraryChanged(msg) => {
+                    self.invalidate_library();
+                    self.set_status(msg);
+                }
+                crate::inbox::Update::Lyrics { catalog_id, lines } => self.set_lyrics(catalog_id, lines),
+                crate::inbox::Update::Status(msg) => self.set_status(msg),
+            }
+        }
+        let wanted = self.lyrics_wanted().map(str::to_owned);
+        if wanted.is_some() && wanted != self.lyrics_requested {
+            if let (Some(id), Some(fetch)) = (wanted.clone(), self.lyrics_fetcher.as_mut()) {
+                fetch(id);
+            }
+            self.lyrics_requested = wanted;
+        }
     }
 
     /// Pins the shuffle order (tests).
