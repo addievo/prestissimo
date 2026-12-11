@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+am-apple = { path = "../apple" }
 am-media = { path = "../media" }
 anyhow = "1"
 base64 = "0.22"

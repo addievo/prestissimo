@@ -1,0 +1,11 @@
+[package]
+name = "am-apple"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }

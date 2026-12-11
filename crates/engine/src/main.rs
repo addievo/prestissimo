@@ -2,7 +2,7 @@
 //!
 //! Usage: am-engine play <catalogue song id | search terms> [--volume 0.25] [--seconds 20]
 
-mod apple;
+use am_apple as apple;
 mod drm;
 mod hls;
 mod meter;
