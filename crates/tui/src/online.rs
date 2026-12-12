@@ -11,10 +11,11 @@
 //!   request has taken longer than [`PATIENCE`] (the answer still comes if it can);
 //! - the fetcher makes that one request.
 //!
-//! Answers go back as [`Update::CatalogResults`] (then [`Update::CatalogAlbums`] when Apple
-//! Music found albums too) or [`Update::CatalogFailed`] through the [`Notifier`], which wakes the
-//! UI loop. An answer for a query the user has typed past is not sent (the app would ignore it),
-//! but a good one is still remembered.
+//! One request answers a query with every kind at once (Top Results, songs, albums, artists,
+//! playlists, stations and radio shows: [`Found`]). Answers go back as [`Update::CatalogResults`]
+//! or [`Update::CatalogFailed`] through the [`Notifier`], which wakes the UI loop. An answer for a
+//! query the user has typed past is not sent (the app would ignore it), but a good one is still
+//! remembered.
 //!
 //! A second, smaller worker ([`start_albums`]) fetches the tracks of an Apple Music album the
 //! user opened from search, answering with [`Update::CatalogAlbumTracks`]: one thread, asleep on
@@ -26,7 +27,7 @@
 //! fetcher an [`AlbumFetcher`], so tests use fakes.
 
 use crate::inbox::{Notifier, Update};
-use prestissimo_apple::{Album, Song};
+use prestissimo_apple::Song;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -38,7 +39,7 @@ pub const DEBOUNCE: Duration = Duration::from_millis(250);
 pub const CACHE_QUERIES: usize = 64;
 /// How long a remembered answer is reused.
 pub const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-/// Songs (and albums) asked for per search (the most the API gives per type).
+/// Results of each kind asked for per search (the most the API gives per type).
 pub const RESULT_LIMIT: u32 = 25;
 /// How many albums' tracks the album worker remembers.
 pub const ALBUM_CACHE: usize = 16;
@@ -65,16 +66,12 @@ pub fn searchable(query: &str) -> bool {
     query.trim().chars().nth(MIN_QUERY_CHARS - 1).is_some()
 }
 
-/// What Apple Music's catalogue answered for a search.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Found {
-    pub songs: Vec<Song>,
-    pub albums: Vec<Album>,
-}
+/// What Apple Music's catalogue answered for a search: every kind at once.
+pub type Found = prestissimo_apple::search::SearchAnswer;
 
-/// Searches Apple Music's catalogue: up to `limit` songs and up to `limit` albums for `term`, or
-/// a short message saying why not ("offline", "Apple Music did not answer"), shown as is in the
-/// search view.
+/// Searches Apple Music's catalogue: up to `limit` results of each kind for `term`, or a short
+/// message saying why not ("offline", "Apple Music did not answer"), shown as is in the search
+/// view.
 pub trait Searcher: Send + 'static {
     fn search(&mut self, term: &str, limit: u32) -> Result<Found, String>;
 }
@@ -85,28 +82,25 @@ where
     F: FnMut(&str, u32) -> Result<Vec<Song>, String> + Send + 'static,
 {
     fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
-        self(term, limit).map(|songs| Found { songs, albums: Vec::new() })
+        self(term, limit).map(|songs| Found { songs, ..Found::default() })
     }
 }
 
 /// The real catalogue: an [`prestissimo_apple::Client`], created on the first search (and tried again on
 /// the next search when creating it failed, say while offline). A client whose tokens Apple Music
-/// refused is dropped, so the next search reads them again (the user may have saved a new one).
+/// refused is dropped, so the next search reads them again (the user may have saved a new one), and
+/// so is one made before the sign-in changed (see [`crate::signin::Kept`]).
 #[derive(Default)]
 pub struct AppleSearcher {
-    client: Option<prestissimo_apple::Client>,
+    client: crate::signin::Kept<prestissimo_apple::Client>,
 }
 
 impl Searcher for AppleSearcher {
     fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
-        let client = match self.client.take() {
-            Some(c) => c,
-            None => prestissimo_apple::Client::new().map_err(|e| short_message(&e))?,
-        };
-        let answer =
-            client.search(term, limit).map(|r| Found { songs: r.songs, albums: r.albums }).map_err(|e| short_message(&e));
+        let (client, stamp) = self.client.take_or(|| prestissimo_apple::Client::new().map_err(|e| short_message(&e)))?;
+        let answer = client.search_all(term, limit).map_err(|e| short_message(&e));
         if answer.as_ref().err().is_none_or(|message| keeps_client(message)) {
-            self.client = Some(client);
+            self.client.keep(client, stamp);
         }
         answer
     }
@@ -409,8 +403,8 @@ impl Coordinator {
         }
     }
 
-    /// Sends an answer to the app, unless the user has typed past its query: the songs, then
-    /// the albums when there are any (so the section is answered before its albums come).
+    /// Sends an answer to the app (all of it in one message), unless the user has typed past its
+    /// query.
     fn tell(&self, query: String, answer: Result<Found, String>) {
         if query_key(&query) != self.latest {
             return;
@@ -421,12 +415,7 @@ impl Coordinator {
             }
         }
         match answer {
-            Ok(Found { songs, albums }) => {
-                self.notifier.send(Update::CatalogResults { query: query.clone(), songs });
-                if !albums.is_empty() {
-                    self.notifier.send(Update::CatalogAlbums { query, albums });
-                }
-            }
+            Ok(found) => self.notifier.send(Update::CatalogResults { query, found }),
             Err(message) => self.notifier.send(Update::CatalogFailed { query, message }),
         }
     }
@@ -486,22 +475,19 @@ where
 }
 
 /// The real album fetcher: its own [`prestissimo_apple::Client`], created on the first album
-/// opened, and dropped (to read the tokens again next time) when Apple Music refused them, as
-/// [`AppleSearcher`] does.
+/// opened, and dropped (to read the tokens again next time) when Apple Music refused them or the
+/// sign-in changed, as [`AppleSearcher`] does.
 #[derive(Default)]
 pub struct AppleAlbums {
-    client: Option<prestissimo_apple::Client>,
+    client: crate::signin::Kept<prestissimo_apple::Client>,
 }
 
 impl AlbumFetcher for AppleAlbums {
     fn tracks(&mut self, album_id: &str) -> Result<Vec<Song>, String> {
-        let client = match self.client.take() {
-            Some(c) => c,
-            None => prestissimo_apple::Client::new().map_err(|e| short_message(&e))?,
-        };
+        let (client, stamp) = self.client.take_or(|| prestissimo_apple::Client::new().map_err(|e| short_message(&e)))?;
         let answer = client.album_tracks(album_id).map_err(|e| short_message(&e));
         if answer.as_ref().err().is_none_or(|message| keeps_client(message)) {
-            self.client = Some(client);
+            self.client.keep(client, stamp);
         }
         answer
     }
@@ -551,6 +537,7 @@ fn album_tracks<F: AlbumFetcher>(from_app: Receiver<String>, mut fetcher: F, not
 mod tests {
     use super::*;
     use crate::inbox::{inbox, Inbox};
+    use prestissimo_apple::Album;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -591,8 +578,8 @@ mod tests {
     /// What `next` returned, as (query, Ok(ids) or Err(message)).
     fn answer(u: Option<Update>) -> (String, Result<Vec<String>, String>) {
         match u {
-            Some(Update::CatalogResults { query, songs }) => {
-                (query, Ok(songs.into_iter().map(|s| s.catalog_id.unwrap_or_default()).collect()))
+            Some(Update::CatalogResults { query, found }) => {
+                (query, Ok(found.songs.into_iter().map(|s| s.catalog_id.unwrap_or_default()).collect()))
             }
             Some(Update::CatalogFailed { query, message }) => (query, Err(message)),
             other => panic!("expected a catalogue answer, got {other:?}"),
@@ -951,21 +938,24 @@ mod tests {
     #[test]
     fn the_real_searcher_has_no_client_until_the_first_search() {
         // Constructing it (as `start` does) reads no token and opens no connection.
-        assert!(AppleSearcher::default().client.is_none());
-        assert!(AppleAlbums::default().client.is_none());
+        assert!(!AppleSearcher::default().client.holds());
+        assert!(!AppleAlbums::default().client.holds());
     }
 
-    // ---- albums ----
+    // ---- every kind in one answer ----
 
-    /// A catalogue that finds one song and, unless the term says "single", one album named
-    /// after the term; counts its searches.
+    /// A catalogue that finds, for each term, one song, one album (unless the term says
+    /// "single"), an artist, a playlist, a station, a radio show and a Top Result; counts its
+    /// searches.
     #[derive(Clone, Default)]
-    struct WithAlbums {
+    struct EveryKind {
         calls: Arc<AtomicUsize>,
     }
 
-    impl Searcher for WithAlbums {
+    impl Searcher for EveryKind {
         fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
+            use prestissimo_apple::browse::{Item, Show, Station};
+            use prestissimo_apple::{Artist, Playlist};
             assert_eq!(limit, RESULT_LIMIT);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let term = term.to_lowercase();
@@ -974,44 +964,85 @@ mod tests {
             } else {
                 vec![Album { catalog_id: Some(format!("al:{term}")), name: format!("Album {term}"), ..Album::default() }]
             };
-            Ok(Found { songs: vec![song(&format!("id:{term}"))], albums })
+            let artist = Artist { catalog_id: Some(format!("ar:{term}")), name: format!("Artist {term}"), ..Artist::default() };
+            Ok(Found {
+                top: vec![Item::Artist(artist.clone())],
+                songs: vec![song(&format!("id:{term}"))],
+                albums,
+                artists: vec![artist],
+                playlists: vec![Playlist { catalog_id: Some(format!("pl.{term}")), ..Playlist::default() }],
+                stations: vec![Station { id: format!("ra.{term}"), ..Station::default() }],
+                shows: vec![Show { id: format!("show:{term}"), ..Show::default() }],
+            })
         }
     }
 
-    /// The catalogue ids of an album answer, as (query, ids).
-    fn albums_of(u: Option<Update>) -> (String, Vec<String>) {
+    /// Every kind of an answer, as (query, ids by kind).
+    fn kinds_of(u: Option<Update>) -> (String, Vec<Vec<String>>) {
+        use prestissimo_apple::browse::Item;
         match u {
-            Some(Update::CatalogAlbums { query, albums }) => {
-                (query, albums.into_iter().map(|a| a.catalog_id.unwrap_or_default()).collect())
+            Some(Update::CatalogResults { query, found }) => {
+                let id = |o: &Option<String>| o.clone().unwrap_or_default();
+                let top = found
+                    .top
+                    .iter()
+                    .map(|i| match i {
+                        Item::Artist(a) => id(&a.catalog_id),
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
+                let ids = vec![
+                    top,
+                    found.songs.iter().map(|s| id(&s.catalog_id)).collect(),
+                    found.albums.iter().map(|a| id(&a.catalog_id)).collect(),
+                    found.artists.iter().map(|a| id(&a.catalog_id)).collect(),
+                    found.playlists.iter().map(|p| id(&p.catalog_id)).collect(),
+                    found.stations.iter().map(|s| s.id.clone()).collect(),
+                    found.shows.iter().map(|s| s.id.clone()).collect(),
+                ];
+                (query, ids)
             }
-            other => panic!("expected catalogue albums, got {other:?}"),
+            other => panic!("expected a catalogue answer, got {other:?}"),
         }
+    }
+
+    fn every(term: &str, album: bool) -> Vec<Vec<String>> {
+        let one = |s: String| vec![s];
+        vec![
+            one(format!("ar:{term}")),
+            one(format!("id:{term}")),
+            if album { one(format!("al:{term}")) } else { Vec::new() },
+            one(format!("ar:{term}")),
+            one(format!("pl.{term}")),
+            one(format!("ra.{term}")),
+            one(format!("show:{term}")),
+        ]
     }
 
     #[test]
-    fn albums_follow_the_songs_of_their_answer_also_from_the_cache() {
-        let searcher = WithAlbums::default();
+    fn one_message_carries_every_kind_also_from_the_cache() {
+        let searcher = EveryKind::default();
         let calls = searcher.calls.clone();
         let (n, answers) = Answers::new();
         let tx = start_with(searcher, n, tuning(10));
         tx.send("Neon".into()).unwrap();
-        // The songs first (the section is answered), then its albums, for the query as typed.
-        assert_eq!(answer(answers.next(LONG)), ("Neon".into(), Ok(vec!["id:neon".into()])));
-        assert_eq!(albums_of(answers.next(LONG)), ("Neon".into(), vec!["al:neon".into()]));
-        // The cache answers with both too.
+        // One message, for the query as typed: Top Results and every section.
+        assert_eq!(kinds_of(answers.next(LONG)), ("Neon".into(), every("neon", true)));
+        assert!(answers.next(Duration::from_millis(100)).is_none(), "and nothing after it");
+        // The cache answers with all of it too.
         tx.send(" neon".into()).unwrap();
-        assert_eq!(answer(answers.next(LONG)).0, " neon");
-        assert_eq!(albums_of(answers.next(LONG)), (" neon".into(), vec!["al:neon".into()]));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        // No albums found: no album message at all.
+        assert_eq!(kinds_of(answers.next(LONG)), (" neon".into(), every("neon", true)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one request per query");
+        // No albums found: the rest still comes, in the one message.
         tx.send("single".into()).unwrap();
-        assert_eq!(answer(answers.next(LONG)), ("single".into(), Ok(vec!["id:single".into()])));
+        assert_eq!(kinds_of(answers.next(LONG)), ("single".into(), every("single", false)));
         assert!(answers.next(Duration::from_millis(100)).is_none(), "nothing more");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn albums_for_a_query_typed_past_are_not_sent() {
-        let searcher = WithAlbums::default();
+    fn an_answer_for_a_query_typed_past_is_not_sent_whatever_it_holds() {
+        let searcher = EveryKind::default();
         let started = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = started.clone();
         let mut inner = searcher.clone();
@@ -1031,9 +1062,8 @@ mod tests {
         tx.send("first".into()).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         tx.send("second".into()).unwrap();
-        // "first" was typed past while it was out: neither its songs nor its albums come.
-        assert_eq!(answer(answers.next(LONG)).0, "second");
-        assert_eq!(albums_of(answers.next(LONG)).0, "second");
+        // "first" was typed past while it was out: none of it comes.
+        assert_eq!(kinds_of(answers.next(LONG)), ("second".into(), every("second", true)));
         assert!(answers.next(Duration::from_millis(100)).is_none());
         assert_eq!(*started.lock().unwrap(), ["first", "second"]);
     }

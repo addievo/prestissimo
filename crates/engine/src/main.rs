@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   prestissimo-engine serve                      (driven by the Prestissimo TUI over stdin/stdout)
-//!   prestissimo-engine play <song id | search terms> [--volume 0.25] [--seconds 20]
+//!   prestissimo-engine play <song id | ra. station or episode id | search terms> [--volume 0.25] [--seconds 20]
 //!   prestissimo-engine devices
 
 use prestissimo_apple as apple;
@@ -12,6 +12,7 @@ mod hls;
 mod meter;
 mod outbox;
 mod player;
+mod radio;
 mod serve;
 
 use anyhow::{bail, Result};
@@ -83,7 +84,7 @@ fn main() -> Result<()> {
             let session = prestissimo_media::win::playready::session(&drm.cdm, tx)?; // no request, no license
             let p = player::Prepared {
                 catalog_id: id.clone(), playlist: pl, license: drm::License { session }, init: all, start_segment: 0, first,
-                prepared_at: Instant::now(), lookup_ms: 0, license_ms: 0, bytes_ms: 0,
+                prepared_at: Instant::now(), lookup_ms: 0, license_ms: 0, bytes_ms: 0, live: None, rebase: false,
             };
             let w0 = Instant::now();
             let mut w = player::Track::start(Some(&client), &drm, p, 0.0, 0.0, true, None)?;
@@ -147,9 +148,12 @@ fn main() -> Result<()> {
     prestissimo_media::win::ensure_com();
     let client = apple::Client::new()?;
     let after_client = t.elapsed();
-    let drm = drm::Drm::open()?;
+    let drm = std::sync::Arc::new(drm::Drm::open()?);
     let after_drm = t.elapsed();
-    let (id, label) = if query.chars().all(|c| c.is_ascii_digit()) {
+    let (id, label) = if apple::radio::is_radio_id(&query) {
+        // A live station or a radio episode: played through the radio path.
+        (query.clone(), "radio".to_string())
+    } else if query.chars().all(|c| c.is_ascii_digit()) {
         let l = client.song_label(&query)?;
         (query, l)
     } else {

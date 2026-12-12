@@ -1,6 +1,6 @@
 //! The sidebar, as the web app has it (PARITY UI track): Home, New, Radio and Search, then the
 //! Library (Recently Added, Artists, Albums, Songs, Made for You), then the Playlists (all of
-//! them, then each library playlist), then the Queue. It shows on the left of a terminal at least
+//! them, then each library playlist), then the Queue, and Settings at the bottom. It shows on the left of a terminal at least
 //! [`MIN_WIDTH`] columns wide unless the user turned it off (`b`, saved); Tab moves the focus
 //! between it and the content, and while it has the focus Up, Down and Enter work in it.
 //!
@@ -25,6 +25,8 @@ pub enum Entry {
     Playlist(usize),
     /// A blank row; never selected.
     Gap,
+    /// Settings (also `,` from anywhere): the app's own screen, not a view.
+    Settings,
 }
 
 /// The rows above the playlists.
@@ -43,8 +45,8 @@ const TOP: [Entry; 12] = [
     Entry::View(View::Playlists),
 ];
 
-/// The rows below the playlists.
-const BOTTOM: [Entry; 2] = [Entry::Gap, Entry::View(View::Queue)];
+/// The rows below the playlists: the Queue, then Settings at the bottom.
+const BOTTOM: [Entry; 4] = [Entry::Gap, Entry::View(View::Queue), Entry::Gap, Entry::Settings];
 
 #[derive(Debug)]
 pub struct Sidebar {
@@ -93,11 +95,17 @@ impl Sidebar {
             Entry::View(v) => v.title(),
             Entry::Playlist(i) => self.playlists.get(i).map_or("", |p| p.name.as_str()),
             Entry::Gap => "",
+            Entry::Settings => "Settings",
         }
     }
 
     fn selectable(&self, i: usize) -> bool {
-        matches!(self.entry(i), Some(Entry::View(_) | Entry::Playlist(_)))
+        matches!(self.entry(i), Some(Entry::View(_) | Entry::Playlist(_) | Entry::Settings))
+    }
+
+    /// The row of Settings (the last one).
+    pub fn settings_row(&self) -> usize {
+        self.len() - 1
     }
 
     /// The row of a view.
@@ -162,7 +170,26 @@ mod tests {
         let labels: Vec<&str> = (0..s.len()).map(|i| s.label(s.entry(i).unwrap())).collect();
         assert_eq!(
             labels,
-            ["Home", "New", "Radio", "Search", "Library", "Recently Added", "Artists", "Albums", "Songs", "Made for You", "Playlists", "All Playlists", "List 0", "List 1", "", "Queue"]
+            [
+                "Home",
+                "New",
+                "Radio",
+                "Search",
+                "Library",
+                "Recently Added",
+                "Artists",
+                "Albums",
+                "Songs",
+                "Made for You",
+                "Playlists",
+                "All Playlists",
+                "List 0",
+                "List 1",
+                "",
+                "Queue",
+                "",
+                "Settings"
+            ]
         );
         s.point_at(3, 20);
         s.step(Nav::Down, 20);
@@ -170,10 +197,13 @@ mod tests {
         s.step(Nav::Up, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Search)));
         s.step(Nav::Bottom, 20);
-        assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Queue)));
+        assert_eq!(s.entry(s.cursor.selected), Some(Entry::Settings), "Settings is at the bottom");
+        assert_eq!(s.settings_row(), s.cursor.selected);
+        s.step(Nav::Up, 20);
+        assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Queue)), "over the blank row");
         s.step(Nav::Up, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::Playlist(1)), "over the blank row");
-        assert_eq!(s.row_of(View::Queue), s.len() - 1);
+        assert_eq!(s.row_of(View::Queue), s.len() - 3);
         assert_eq!(s.playlist_row(0), 12);
     }
 

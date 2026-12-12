@@ -628,6 +628,12 @@ impl Feed {
         self.streams[i].pump();
     }
 
+    /// Stream `i`'s audio queued and not handed to the engine yet, in 100 ns units (what a
+    /// streamer is ahead of playback by).
+    pub fn queued_duration(&self, i: usize) -> i64 {
+        self.streams[i].state.lock().unwrap().samples.iter().map(|s| s.duration.max(0)).sum()
+    }
+
     /// Marks stream `i` ended once its queued samples are delivered.
     pub fn end(&self, i: usize) {
         self.streams[i].state.lock().unwrap().ended = true;

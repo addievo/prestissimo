@@ -116,6 +116,8 @@ pub(crate) fn item(v: Value) -> Option<Item> {
         "playlists" | "library-playlists" => K::Playlist,
         "artists" | "library-artists" => K::Artist,
         "stations" => K::Station,
+        // A radio show (see crate::radio); curators of other kinds are skipped.
+        "apple-curators" => return crate::radio::show(&v).map(Item::Show),
         _ => return None,
     };
     match k {
@@ -139,7 +141,8 @@ pub(crate) fn item(v: Value) -> Option<Item> {
             .and_then(wire::artist)
             .filter(|a| a.catalog_id.is_some() || a.library_id.is_some())
             .map(Item::Artist),
-        K::Station => station(&v).map(Item::Station),
+        // A radio show's episode is a show item (it plays on its own); any other a station.
+        K::Station => crate::radio::episode(&v).map(Item::Show).or_else(|| station(&v).map(Item::Station)),
     }
 }
 

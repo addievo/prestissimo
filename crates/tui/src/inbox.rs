@@ -18,12 +18,14 @@ pub enum Update {
     Lyrics { catalog_id: String, lines: Vec<LyricLine> },
     /// A status line message (sync progress, a background failure).
     Status(String),
-    /// Apple Music catalogue songs for a search query (answer to the app's catalogue search).
-    CatalogResults { query: String, songs: Vec<prestissimo_apple::Song> },
+    /// A library sync could not be done (not signed in, offline, the library unreadable): the
+    /// message goes to the status line, and Settings' Sync now is ready again.
+    SyncFailed(String),
+    /// Apple Music's answer to a search query (answer to the app's catalogue search): Top
+    /// Results and every kind it found, in one message (SEARCH track).
+    CatalogResults { query: String, found: crate::online::Found },
     /// The catalogue search for `query` failed (offline, throttled); the message is short.
     CatalogFailed { query: String, message: String },
-    /// Apple Music catalogue albums for a search query (SEARCH ALBUMS track).
-    CatalogAlbums { query: String, albums: Vec<prestissimo_apple::Album> },
     /// The tracks of an Apple Music catalogue album the user opened from search (SEARCH ALBUMS
     /// track); `album_id` is its catalogue id. Empty when it could not be loaded.
     CatalogAlbumTracks { album_id: String, songs: Vec<prestissimo_apple::Song> },
@@ -47,6 +49,9 @@ pub enum Update {
     MediaKey(MediaKey),
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
+    /// An answer from the settings worker (SETTINGS track): the account, the AI assistants, the
+    /// update check, a copy or an open (see [`crate::settings`]).
+    Settings(crate::app::settings::Outcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

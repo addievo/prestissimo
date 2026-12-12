@@ -302,6 +302,20 @@ impl Client {
             .collect())
     }
 
+    /// An authenticated JSON POST to one of Apple's playback URLs outside the API (the radio key
+    /// server): the status and the body, whatever the status. The caller checks the URL is
+    /// Apple's (the user's token goes with it). No retries: a license request is not repeated.
+    pub(crate) fn post_json(&self, url: &str, body: &Value) -> Result<(u16, String)> {
+        #[cfg(test)]
+        if let Some(api) = &self.fake {
+            return api("POST", url, &[], Some(body));
+        }
+        let mut resp = self.authed_post(url).send_json(body).with_context(|| format!("POST {}", short(url)))?;
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string()?;
+        Ok((status, text))
+    }
+
     /// Posts a PlayReady SOAP challenge (base64) for one key; returns the license bytes.
     pub fn license(&self, adam_id: &str, key_uri: &str, challenge_b64: &str) -> Result<Vec<u8>> {
         let mut resp = self
@@ -333,6 +347,16 @@ impl Client {
             bail!("GET {}: HTTP {status}", short(url));
         }
         Ok(body)
+    }
+
+    /// The whole body of a URL (a radio stream's init segment, or one of its segments).
+    pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let mut resp = self.http.get(url).call().with_context(|| format!("GET {}", short(url)))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            bail!("GET {}: HTTP {status}", short(url));
+        }
+        Ok(resp.body_mut().with_config().limit(64 << 20).read_to_vec()?)
     }
 
     /// Bytes `start..=end` of a URL.

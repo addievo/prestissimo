@@ -8,13 +8,18 @@ pub mod browse;
 mod client;
 pub mod models;
 mod pages;
+pub mod pins;
+pub mod radio;
 mod requests;
+pub mod search;
 mod shelves;
 mod ttml;
 mod wire;
 
 #[cfg(test)]
 mod browse_tests;
+#[cfg(test)]
+mod radio_tests;
 #[cfg(test)]
 mod tests;
 

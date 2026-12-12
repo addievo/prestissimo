@@ -68,22 +68,20 @@ pub trait Source: Send + 'static {
 /// meanwhile).
 #[derive(Default)]
 pub struct AppleSource {
-    client: Option<prestissimo_apple::Client>,
+    /// Made again once the sign-in changed (see [`crate::signin::Kept`]).
+    client: crate::signin::Kept<prestissimo_apple::Client>,
 }
 
 impl AppleSource {
     fn with<T>(&mut self, call: impl FnOnce(&prestissimo_apple::Client) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let client = match self.client.take() {
-            Some(c) => c,
-            None => prestissimo_apple::Client::new()?,
-        };
+        let (client, stamp) = self.client.take_or(prestissimo_apple::Client::new)?;
         let answer = call(&client);
         let refused = answer.as_ref().err().is_some_and(|e| {
             let text = format!("{e:#}");
             text.contains("HTTP 401") || text.contains("HTTP 403")
         });
         if !refused {
-            self.client = Some(client);
+            self.client.keep(client, stamp);
         }
         answer
     }
@@ -471,6 +469,6 @@ mod tests {
     #[test]
     fn the_real_source_has_no_client_until_the_first_request() {
         let s = AppleSource::default();
-        assert!(s.client.is_none());
+        assert!(!s.client.holds());
     }
 }

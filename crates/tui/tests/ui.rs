@@ -430,7 +430,11 @@ fn catalog_song(i: usize) -> prestissimo_apple::Song {
 }
 
 fn answer(app: &mut TestApp, n: &prestissimo_tui::Notifier, query: &str, songs: Vec<prestissimo_apple::Song>) {
-    n.send(prestissimo_tui::Update::CatalogResults { query: query.into(), songs });
+    answer_found(app, n, query, prestissimo_tui::online::Found { songs, ..Default::default() });
+}
+
+fn answer_found(app: &mut TestApp, n: &prestissimo_tui::Notifier, query: &str, found: prestissimo_tui::online::Found) {
+    n.send(prestissimo_tui::Update::CatalogResults { query: query.into(), found });
     app.poll_inbox();
 }
 
@@ -483,21 +487,23 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     let s = screen(&term);
     assert!(s[1].contains("2 songs · 2 on Apple Music"), "{}", s[1]);
     assert!(s[5].contains("Apple Music") && s[5].contains("2 more songs") && !s[5].contains("Searching"), "{}", s[5]);
-    assert!(s[6].contains("Catalogue Find 01") && s[6].contains("Somebody Elsewhere") && s[6].contains("3:21"), "{}", s[6]);
-    assert!(s[7].contains("Catalogue Find 02"), "{}", s[7]);
+    assert!(s[6].contains("Songs on Apple Music") && s[6].contains("2 songs"), "{}", s[6]);
+    assert!(s[7].contains("Catalogue Find 01") && s[7].contains("Somebody Elsewhere") && s[7].contains("3:21"), "{}", s[7]);
+    assert!(s[8].contains("Catalogue Find 02"), "{}", s[8]);
     assert_eq!(s.iter().filter(|l| l.contains("Neon Rain")).count(), 1);
     // Idle afterwards: nothing to redraw.
     app.poll_inbox();
     app.prepare();
     assert!(!app.take_dirty());
 
-    // The cursor goes from the library into the section, stepping over its header.
+    // The cursor goes from the library into the section, stepping over its headers.
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Down);
     draw(&mut term, &app);
     let buf = term.backend().buffer();
-    assert_eq!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "the first Apple Music row is selected");
-    assert_ne!(buf[(1, 5)].bg, Color::Rgb(46, 46, 58), "the header never is");
+    assert_eq!(buf[(1, 7)].bg, Color::Rgb(46, 46, 58), "the first Apple Music row is selected");
+    assert_ne!(buf[(1, 5)].bg, Color::Rgb(46, 46, 58), "a header never is");
+    assert_ne!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "a header never is");
 
     // A query nothing in the library matches: the section is the whole list; a failure shows its
     // short reason in the header, in the warning colour, and never on the status line.
@@ -600,7 +606,6 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
     for c in "pink".chars() {
         press(&mut app, KeyCode::Char(c));
     }
-    answer(&mut app, &n, "pink", vec![catalog_song(1)]);
     let animals = prestissimo_apple::Album {
         catalog_id: Some("am1".into()),
         name: "Animals".into(),
@@ -609,11 +614,10 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
         track_count: Some(5),
         ..Default::default()
     };
-    n.send(prestissimo_tui::Update::CatalogAlbums { query: "pink".into(), albums: vec![animals] });
-    app.poll_inbox();
+    answer_found(&mut app, &n, "pink", prestissimo_tui::online::Found { songs: vec![catalog_song(1)], albums: vec![animals], ..Default::default() });
     draw(&mut term, &app);
     let s = screen(&term);
-    assert!(s[1].contains("3 songs · 2 albums · 2 on Apple Music"), "{}", s[1]);
+    assert!(s[1].contains("3 songs · 2 albums · 1 artist · 2 on Apple Music"), "{}", s[1]);
     // Three library songs (rows 3 to 5), then the Albums section: name, artist, year, songs.
     assert!(s[5].contains("Speak to Me"), "{}", s[5]);
     assert!(s[6].contains("Albums") && s[6].contains("2 albums") && s[6].contains('─'), "{}", s[6]);
@@ -623,11 +627,15 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
         let l = &s[y];
         assert!(l.contains(album) && l.contains("Pink Floyd") && l.contains("1973") && l.trim_end().ends_with(songs), "{l}");
     }
-    // The Apple Music section: its song, then its albums under their own header.
-    assert!(s[9].contains("Apple Music") && s[9].contains("1 more song"), "{}", s[9]);
-    assert!(s[10].contains("Catalogue Find 01"), "{}", s[10]);
-    assert!(s[11].contains("Albums on Apple Music") && s[11].contains("1 album"), "{}", s[11]);
-    assert!(s[12].contains("Animals") && s[12].contains("1977") && s[12].trim_end().ends_with("5 songs"), "{}", s[12]);
+    // The library's artist, then the Apple Music section: its albums, then its song, each under
+    // its own header.
+    assert!(s[9].contains("Artists") && s[9].contains("1 artist in your library"), "{}", s[9]);
+    assert!(s[10].contains("Pink Floyd") && s[10].contains("Artist"), "{}", s[10]);
+    assert!(s[11].contains("Apple Music") && s[11].contains("1 more song · 1 album"), "{}", s[11]);
+    assert!(s[12].contains("Albums on Apple Music") && s[12].contains("1 album"), "{}", s[12]);
+    assert!(s[13].contains("Animals") && s[13].contains("1977") && s[13].trim_end().ends_with("5 songs"), "{}", s[13]);
+    assert!(s[14].contains("Songs on Apple Music"), "{}", s[14]);
+    assert!(s[15].contains("Catalogue Find 01"), "{}", s[15]);
 
     // The cursor steps over the Albums header onto the albums.
     press(&mut app, KeyCode::Esc);

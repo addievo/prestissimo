@@ -14,7 +14,7 @@
 //! minutes with nothing playing and no request. Its failures go to
 //! `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
 
-use prestissimo_tui::signin::{Finished, Trigger};
+use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -93,11 +93,15 @@ fn run(headless: bool) -> anyhow::Result<()> {
         .and_then(|t| iso8601_to_unix(&t))
         .is_none_or(|t| now_unix().saturating_sub(t) > RESYNC_AFTER.as_secs());
 
-    let mut app = App::new(library, engine, start_state(&state_path));
+    let saved = start_state(&state_path);
+    let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
-    // warm up the first time, and this pays that before the first Play instead of on it.
-    app.enable_auto_warm();
+    // warm up the first time, and this pays that before the first Play instead of on it (unless
+    // Settings turned the warm-up off).
+    if saved.warm_up {
+        app.enable_auto_warm();
+    }
     // Prepare the song under the cursor too (after a short dwell, engine side), so Enter on it
     // starts like a skip to the next track. Headless there is no cursor.
     if !headless {
@@ -148,11 +152,33 @@ fn run(headless: bool) -> anyhow::Result<()> {
             },
             outcomes,
         );
+        // Settings (`,`): the account, the AI assistants, the update check, the clipboard and
+        // Windows' settings, off the UI thread.
+        let settings = prestissimo_tui::settings::start(notifier.clone());
+        app.set_settings_worker(move |request| {
+            let _ = settings.send(request);
+        });
     }
     if empty {
         app.set_status("Syncing your Apple Music library...");
     }
     let (lyrics, resync) = start_background(notifier, lib_path, empty || stale);
+    if !headless {
+        // Settings' Sync now and Auto sync take the same path; the timer sleeps until a sync is
+        // due. Only the player on screen syncs by the clock: a headless one (started by
+        // prestissimo-mcp) never syncs the same library beside it.
+        let (now, timed) = (resync.clone(), resync.clone());
+        let timer = prestissimo_tui::settings::start_auto_sync(move || {
+            let _ = timed.send(());
+        });
+        app.set_settings_sync(
+            move || now.send(()).is_ok(),
+            move |schedule| {
+                let _ = timer.send(schedule);
+            },
+            empty || stale,
+        );
+    }
     // An action that changed the library (added or deleted something, edited a playlist) syncs
     // it again in the background, on the same path as the sync at launch.
     app.set_library_sync(move || {
@@ -169,10 +195,12 @@ fn run(headless: bool) -> anyhow::Result<()> {
     launch(app, &state_path, headless, remote_off, media_keys)
 }
 
-/// The saved state the player starts with: the volume, Autoplay and the sidebar as they were, on
-/// Home (as the web app starts).
+/// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
+/// as they were, on the screen Settings' "Open on" names (Home, as the web app starts, unless
+/// changed).
 fn start_state(path: &Path) -> prestissimo_tui::Saved {
-    prestissimo_tui::Saved { view: prestissimo_tui::View::Home, ..prestissimo_tui::state::load(path) }
+    let saved = prestissimo_tui::state::load(path);
+    prestissimo_tui::Saved { view: saved.start_view(), ..saved }
 }
 
 /// Runs the built app on the terminal, or headless.
@@ -208,50 +236,54 @@ fn log_headless(what: &str) {
 /// and again for each message on the second sender returned, quietly: no progress on the status
 /// line); serves lyrics. Returns where lyrics requests and those resyncs go. Asleep on the
 /// resync channel when there is nothing to do.
+///
+/// It stays for the whole session, even when the first connection fails (not signed in and the
+/// sign-in window closed, or offline): a later resync (Sync now after Sign in again, say) connects
+/// then. Its clients are made afresh once the sign-in changed ([`Kept`]), so a sync after a
+/// sign-out never syncs the old account.
 fn start_background(n: Notifier, lib_path: PathBuf, sync: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
     let (tx, requests) = mpsc::channel::<String>();
     let (resync, resyncs) = mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("apple".into())
         .spawn(move || {
+            let mut client: Kept<prestissimo_apple::Client> = Kept::default();
             // Not signed in, or Apple refused the sign-in: wait for Apple's sign-in window, then go on.
-            let mut client = loop {
-                match prestissimo_apple::Client::new() {
-                    Ok(c) => break c,
+            let first = loop {
+                match client.take_or(prestissimo_apple::Client::new) {
+                    Ok(c) => break Some(c),
                     Err(e) if needs_sign_in(&e) => {
                         if !sign_in_and_wait(&n, Trigger::User) {
-                            return;
+                            break None;
                         }
                     }
                     Err(e) => {
                         n.send(Update::Status(format!("Apple Music unavailable: {e:#}")));
-                        return;
+                        break None;
                     }
                 }
             };
             {
-                let (client, n) = (client.clone(), n.clone());
+                let mut lyrics_client: Kept<prestissimo_apple::Client> = Kept::default();
+                if let Some((c, stamp)) = &first {
+                    lyrics_client.keep(c.clone(), *stamp);
+                }
+                let n = n.clone();
                 let _ = std::thread::Builder::new().name("lyrics".into()).spawn(move || {
-                    let mut client = client;
                     for id in requests {
-                        // A refused sign-in renewed meanwhile: a fresh client reads the new token.
-                        let lines = client.lyrics(&id).or_else(|e| {
-                            if !needs_sign_in(&e) {
-                                return Err(e);
-                            }
-                            client = prestissimo_apple::Client::new()?;
-                            client.lyrics(&id)
-                        });
-                        let lines = lines.unwrap_or_default();
+                        let lines = lyrics(&mut lyrics_client, &id).unwrap_or_default();
                         n.send(Update::Lyrics { catalog_id: id, lines });
                     }
                 });
             }
-            if sync {
-                sync_library(&n, &lib_path, &mut client, true);
+            if let Some((c, stamp)) = first {
+                client.keep(c, stamp);
+                if sync {
+                    sync_library(&n, &lib_path, &mut client, true);
+                }
             }
-            // An action changed the library: synced again. Requests that piled up during a sync
-            // count once.
+            // An action changed the library, or Settings asked: synced again. Requests that piled
+            // up during a sync count once.
             for () in resyncs.iter() {
                 while resyncs.try_recv().is_ok() {}
                 sync_library(&n, &lib_path, &mut client, false);
@@ -261,19 +293,52 @@ fn start_background(n: Notifier, lib_path: PathBuf, sync: bool) -> (mpsc::Sender
     (tx, resync)
 }
 
-/// One library sync with `client` (replaced by a fresh one should Apple refuse the sign-in and the
-/// user sign in again). `progress` shows its stages on the status line; either way the app hears
-/// when it is done and reloads its lists.
-fn sync_library(n: &Notifier, lib_path: &Path, client: &mut prestissimo_apple::Client, progress: bool) {
+/// A song's lyrics with the kept client (made afresh after a sign-in change). A refused sign-in
+/// renewed meanwhile: a fresh client reads the new token and asks once more.
+fn lyrics(kept: &mut Kept<prestissimo_apple::Client>, id: &str) -> anyhow::Result<Vec<prestissimo_apple::LyricLine>> {
+    let (client, stamp) = kept.take_or(prestissimo_apple::Client::new)?;
+    let (client, stamp, lines) = match client.lyrics(id) {
+        Err(e) if needs_sign_in(&e) => {
+            let (client, stamp) = kept.take_or(prestissimo_apple::Client::new)?;
+            let lines = client.lyrics(id);
+            (client, stamp, lines)
+        }
+        lines => (client, stamp, lines),
+    };
+    kept.keep(client, stamp);
+    lines
+}
+
+/// Why a sync could not start: no saved sign-in (or Apple refused it), or another failure.
+fn sync_failure(e: &anyhow::Error) -> String {
+    if needs_sign_in(e) {
+        "Library sync failed: not signed in to Apple Music (Settings: Sign in again)".into()
+    } else {
+        format!("Library sync failed: {e:#}")
+    }
+}
+
+/// One library sync with the kept client (made afresh after a sign-in change, and again should
+/// Apple refuse the sign-in and the user sign in again). `progress` shows its stages on the status
+/// line; either way the app hears when it is done and reloads its lists, or hears why it failed.
+fn sync_library(n: &Notifier, lib_path: &Path, kept: &mut Kept<prestissimo_apple::Client>, progress: bool) {
+    let (client, stamp) = match kept.take_or(prestissimo_apple::Client::new) {
+        Ok(c) => c,
+        Err(e) => {
+            n.send(Update::SyncFailed(sync_failure(&e)));
+            return;
+        }
+    };
     let mut lib = match prestissimo_library::open(lib_path) {
         Ok(l) => l,
         Err(e) => {
-            n.send(Update::Status(format!("Library sync failed: {e:#}")));
+            kept.keep(client, stamp);
+            n.send(Update::SyncFailed(format!("Library sync failed: {e:#}")));
             return;
         }
     };
     let mut last = Instant::now() - Duration::from_secs(1);
-    let result = lib.sync(&*client, &mut |p| {
+    let result = lib.sync(&client, &mut |p| {
         // Throttled: the status line changes at most four times a second.
         if progress && last.elapsed() >= Duration::from_millis(250) {
             let total = p.total.map(|t| format!(" of {t}")).unwrap_or_default();
@@ -282,28 +347,40 @@ fn sync_library(n: &Notifier, lib_path: &Path, client: &mut prestissimo_apple::C
         }
     });
     match result {
-        Ok(s) => n.send(Update::LibraryChanged(format!(
-            "Library synced: {} songs, {} albums, {} playlists in {:.1} s",
-            s.songs,
-            s.albums,
-            s.playlists,
-            s.millis as f64 / 1000.0
-        ))),
+        Ok(s) => {
+            kept.keep(client, stamp);
+            n.send(Update::LibraryChanged(format!(
+                "Library synced: {} songs, {} albums, {} playlists in {:.1} s",
+                s.songs,
+                s.albums,
+                s.playlists,
+                s.millis as f64 / 1000.0
+            )))
+        }
         Err(e) if needs_sign_in(&e) => {
-            // Apple refused the sign-in during the sync: sign in, then sync once more.
+            // Apple refused the sign-in during the sync: sign in, then sync once more with a
+            // client made from the new token (the refused one is dropped).
+            drop(client);
             if sign_in_and_wait(n, Trigger::Background) {
-                let retried = prestissimo_apple::Client::new().and_then(|c| {
+                let retried = kept.take_or(prestissimo_apple::Client::new).and_then(|(c, stamp)| {
                     let s = lib.sync(&c, &mut |_| {})?;
-                    *client = c;
-                    Ok(s)
+                    Ok((c, stamp, s))
                 });
                 match retried {
-                    Ok(s) => n.send(Update::LibraryChanged(format!("Library synced: {} songs", s.songs))),
-                    Err(e) => n.send(Update::Status(format!("Library sync failed: {e:#}"))),
+                    Ok((c, stamp, s)) => {
+                        kept.keep(c, stamp);
+                        n.send(Update::LibraryChanged(format!("Library synced: {} songs", s.songs)))
+                    }
+                    Err(e) => n.send(Update::SyncFailed(format!("Library sync failed: {e:#}"))),
                 }
+            } else {
+                n.send(Update::SyncFailed(sync_failure(&e)));
             }
         }
-        Err(e) => n.send(Update::Status(format!("Library sync failed: {e:#}"))),
+        Err(e) => {
+            kept.keep(client, stamp);
+            n.send(Update::SyncFailed(format!("Library sync failed: {e:#}")));
+        }
     }
 }
 

@@ -18,7 +18,7 @@
 //! use fakes.
 
 use crate::app::pages::{
-    album_line, BrowseRequest, ARTISTS, CHARTS, HOME, MADE_FOR_YOU, NEW, PAGE_LIFE, RADIO, RECENTLY_ADDED, STATION_FAILED, TRACKS,
+    album_line, BrowseRequest, ARTISTS, CHARTS, HOME, MADE_FOR_YOU, NEW, PAGE_LIFE, RADIO, RECENTLY_ADDED, SHOW, STATION_FAILED, TRACKS,
 };
 use crate::inbox::{Notifier, Update};
 use prestissimo_apple::browse::{Item, Page, Shelf};
@@ -45,15 +45,13 @@ pub trait Source: Send + 'static {
 /// when creating it failed, offline say).
 #[derive(Default)]
 pub struct AppleSource {
-    client: Option<Client>,
+    /// Made again once the sign-in changed (see [`crate::signin::Kept`]).
+    client: crate::signin::Kept<Client>,
 }
 
 impl AppleSource {
     fn with_client<T>(&mut self, f: impl FnOnce(&Client) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let client = match self.client.take() {
-            Some(c) => c,
-            None => Client::new()?,
-        };
+        let (client, stamp) = self.client.take_or(Client::new)?;
         let answer = f(&client);
         // A refused sign-in drops the client: the next request reads the token again.
         let keep = match &answer {
@@ -64,7 +62,7 @@ impl AppleSource {
             }
         };
         if keep {
-            self.client = Some(client);
+            self.client.keep(client, stamp);
         }
         answer
     }
@@ -86,11 +84,23 @@ impl Source for AppleSource {
 pub fn fetch_page(client: &Client, key: &str) -> anyhow::Result<Page> {
     let key = key.trim();
     match key {
-        HOME => client.home_page(),
+        // Home with Top Picks for You first: both asked at once.
+        HOME => std::thread::scope(|s| {
+            let picks = s.spawn(|| client.top_picks());
+            let home = client.home_page();
+            prestissimo_apple::search::with_top_picks(home, picks.join().unwrap_or_else(|_| Ok(None)))
+        }),
+        // The search view's browse categories, a genre's page, a room's page.
+        crate::app::search::LANDING => client.browse_categories(),
         NEW => client.new_page(),
         RADIO => client.radio_page(),
         CHARTS => client.charts_page(),
-        RECENTLY_ADDED => Ok(list_page("Recently Added", client.library_recently_added(RECENTLY_ADDED_LIMIT)?)),
+        // Recently Added with the library's pins on top: both asked at once.
+        RECENTLY_ADDED => std::thread::scope(|s| {
+            let pins = s.spawn(|| client.library_pins());
+            let recent = client.library_recently_added(RECENTLY_ADDED_LIMIT);
+            recently_added_page(pins.join().unwrap_or_else(|_| Ok(Vec::new())), recent)
+        }),
         ARTISTS => Ok(list_page("Artists", client.library_artists()?.into_iter().map(Item::Artist).collect())),
         MADE_FOR_YOU => Ok(list_page("Made for You", client.made_for_you()?.into_iter().map(Item::Playlist).collect())),
         _ => {
@@ -104,9 +114,38 @@ pub fn fetch_page(client: &Client, key: &str) -> anyhow::Result<Page> {
             if let Some(id) = key.strip_prefix("playlist:") {
                 return Ok(playlist_page(client.catalog_playlist_tracks(id.trim())?));
             }
+            // A radio show: its episodes, albums and similar shows.
+            if let Some(id) = key.strip_prefix(SHOW) {
+                return client.show_page(id.trim());
+            }
+            if let Some(id) = key.strip_prefix(prestissimo_apple::search::GENRE_PREFIX) {
+                return client.genre_page(id.trim());
+            }
+            if let Some(room) = key.strip_prefix(prestissimo_apple::search::ROOM_PREFIX) {
+                return client.room_page(room.trim());
+            }
             anyhow::bail!("there is no page called {key}")
         }
     }
+}
+
+/// The title of the library's pins shelf (on top of Recently Added).
+pub const PINS: &str = "Pins";
+
+/// Recently Added, with the library's pins as a shelf on top when there are any. Pins that could
+/// not be read leave just Recently Added; Recently Added that could not be read leaves just the
+/// pins (and is the page's error when there are none).
+pub fn recently_added_page(pins: anyhow::Result<Vec<Item>>, recent: anyhow::Result<Vec<Item>>) -> anyhow::Result<Page> {
+    let pins = pins.unwrap_or_default();
+    let mut page = match recent {
+        Ok(items) => list_page("Recently Added", items),
+        Err(e) if pins.is_empty() => return Err(e),
+        Err(_) => Page { title: "Recently Added".into(), ..Page::default() },
+    };
+    if !pins.is_empty() {
+        page.shelves.insert(0, Shelf { title: PINS.into(), items: pins });
+    }
+    Ok(page)
 }
 
 /// A one-shelf page: a library list (Recently Added, Artists, Made for You).
@@ -387,6 +426,22 @@ mod tests {
         assert!(c.get("k0", now).is_none());
         assert!(c.get(&format!("k{}", CACHE_PAGES + 2), now).is_some());
         assert!(c.get("k5", now + PAGE_LIFE).is_none(), "expired");
+    }
+
+    #[test]
+    fn recently_added_carries_the_librarys_pins_on_top_when_there_are_any() {
+        let album = |n: &str| Item::Album(Album { library_id: Some(format!("l.{n}")), name: n.into(), ..Album::default() });
+        let p = recently_added_page(Ok(vec![album("Pinned")]), Ok(vec![album("New"), album("Newer")])).unwrap();
+        assert_eq!(p.shelves.iter().map(|s| (s.title.as_str(), s.items.len())).collect::<Vec<_>>(), [(PINS, 1), ("Recently Added", 2)]);
+        // No pins, or pins that failed: Recently Added alone, as before.
+        let p = recently_added_page(Ok(Vec::new()), Ok(vec![album("New")])).unwrap();
+        assert_eq!(p.shelves.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Recently Added"]);
+        let p = recently_added_page(Err(anyhow::anyhow!("offline")), Ok(vec![album("New")])).unwrap();
+        assert_eq!(p.shelves.len(), 1);
+        // Recently Added failed: the pins still show; with none, the page fails.
+        let p = recently_added_page(Ok(vec![album("Pinned")]), Err(anyhow::anyhow!("HTTP 500"))).unwrap();
+        assert_eq!(p.shelves.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), [PINS]);
+        assert!(recently_added_page(Ok(Vec::new()), Err(anyhow::anyhow!("HTTP 500"))).is_err());
     }
 
     #[test]

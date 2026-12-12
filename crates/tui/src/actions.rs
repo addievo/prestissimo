@@ -27,12 +27,12 @@
 //! This module is a child of `app` (it works on the app's own state, as `app.rs` does); the
 //! crate root re-exports it as `crate::actions`.
 
-use super::{playable, App, Cursor, SearchRow, View};
+use super::{playable, App, Cursor, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crossterm::event::KeyCode;
-use prestissimo_apple::browse::{share_url, Credit, Item, Rating, Station};
+use prestissimo_apple::browse::{share_url, Credit, Item, Rating, Show, Station};
 use prestissimo_apple::{Playlist, Song};
 use prestissimo_protocol::Command;
 use std::collections::{HashMap, HashSet};
@@ -78,6 +78,11 @@ pub enum Choice {
     CreateStation,
     ViewCredits,
     CopyLink,
+    /// Pins a library item to the top of the library (the Pins shelf on Recently Added).
+    Pin,
+    Unpin,
+    /// Opens a browse category's or a radio show's page.
+    Open,
 }
 
 impl Choice {
@@ -96,6 +101,9 @@ impl Choice {
             Choice::CreateStation => "Create Station",
             Choice::ViewCredits => "View Credits",
             Choice::CopyLink => "Copy Link",
+            Choice::Pin => "Pin",
+            Choice::Unpin => "Unpin",
+            Choice::Open => "Open",
         }
     }
 }
@@ -106,6 +114,8 @@ pub enum Rated {
     Song,
     Album,
     Playlist,
+    /// A Favourite artist (SEARCH track): read like the others, set through the favourites.
+    Artist,
 }
 
 fn nonempty(id: Option<&str>) -> Option<&str> {
@@ -169,15 +179,47 @@ fn ids(item: &Item) -> (Option<&str>, Option<&str>) {
 
 /// The id a song's rating is cached and asked under: its catalogue id, else its library id.
 pub fn song_key(song: &Song) -> Option<&str> {
+    // A live station or an episode in the queue has no song rating.
+    if song.catalog_id.as_deref().is_some_and(prestissimo_apple::radio::is_radio_id) {
+        return None;
+    }
     nonempty(song.catalog_id.as_deref()).or(nonempty(song.library_id.as_deref()))
+}
+
+/// Whether a queue entry is radio (a live station or an episode, by its `ra.` id): no song of
+/// the catalogue or the library, so nothing is rated, added or linked as one.
+pub fn radio_song(song: &Song) -> bool {
+    song.catalog_id.as_deref().is_some_and(prestissimo_apple::radio::is_radio_id)
+}
+
+/// A radio queue entry as what it is: the live station (`live`) or the episode.
+pub fn radio_item(song: &Song, live: bool) -> Item {
+    let id = song.catalog_id.clone().unwrap_or_default();
+    if live {
+        let subtitle = if song.artist == "Live radio" { String::new() } else { song.artist.clone() };
+        Item::Station(Station { id, name: song.name.clone(), subtitle, live: true, artwork: song.artwork.clone() })
+    } else {
+        Item::Show(Show {
+            id,
+            name: song.name.clone(),
+            subtitle: song.artist.clone(),
+            episode: true,
+            artwork: song.artwork.clone(),
+            duration_ms: (song.duration_ms > 0).then_some(song.duration_ms as u64),
+        })
+    }
 }
 
 /// Whether an item's rating can be read and set (songs, albums and playlists), and as what.
 pub fn rated_kind(item: &Item) -> Option<Rated> {
     match item {
+        // Radio in the queue has no rating.
+        Item::Song(s) if radio_song(s) => None,
         Item::Song(_) => Some(Rated::Song),
         Item::Album(_) => Some(Rated::Album),
         Item::Playlist(_) => Some(Rated::Playlist),
+        // Only an artist on Apple Music can be a Favourite.
+        Item::Artist(a) if nonempty(a.catalog_id.as_deref()).is_some() => Some(Rated::Artist),
         Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => None,
     }
 }
@@ -194,8 +236,10 @@ pub fn rating_key(item: &Item) -> Option<String> {
 /// order. Songs, albums and playlists play next or last, are rated, added to or deleted from the
 /// library (by whether the library holds them) and added to a playlist; with a catalogue id they
 /// also lead to their artist (and a song to its album), start a station, show credits (songs) and
-/// have a link. An artist leads to its page, starts a station and has a link; a station has a
-/// link.
+/// have a link. An artist leads to its page, starts a station and has a link (an artist known
+/// only by name, from the library, leads to what the library holds of them); a station has a
+/// link; a category or a radio show opens; an episode plays next or last. A radio entry of the
+/// queue (a live station or an episode kept as a song) is never offered a song's choices.
 pub fn choices(item: &Item, rating: Rating) -> Vec<Choice> {
     use Choice::*;
     let (catalog, library) = ids(item);
@@ -221,6 +265,13 @@ pub fn choices(item: &Item, rating: Rating) -> Vec<Choice> {
         }
     };
     match item {
+        // Normally shown as its station or episode (see App::action_target); should one come as a
+        // song, an episode queues and a live broadcast has nothing.
+        Item::Song(s) if radio_song(s) => {
+            if s.duration_ms > 0 {
+                v.extend([PlayNext, PlayLast]);
+            }
+        }
         Item::Song(s) => {
             common(&mut v, playable(s));
             if catalog.is_some() {
@@ -239,9 +290,14 @@ pub fn choices(item: &Item, rating: Rating) -> Vec<Choice> {
                 v.push(CopyLink);
             }
         }
-        Item::Artist(_) => {
+        Item::Artist(a) => {
             if catalog.is_some() {
+                // Favourite Artist, as on the web (an artist has no Suggest Less).
+                v.push(if rating == Rating::Love { Unfavourite } else { Favourite });
                 v.extend([GoToArtist, CreateStation, CopyLink]);
+            } else if !a.name.trim().is_empty() {
+                // Known by name only (a library artist in search): what the library holds.
+                v.push(GoToArtist);
             }
         }
         Item::Station(_) => {
@@ -249,10 +305,31 @@ pub fn choices(item: &Item, rating: Rating) -> Vec<Choice> {
                 v.push(CopyLink);
             }
         }
-        // Their menus come with the search and radio work that brings them in.
-        Item::Category(_) | Item::Show(_) => {}
+        // A browse category opens its page.
+        Item::Category(_) => {
+            if catalog.is_some() {
+                v.push(Open);
+            }
+        }
+        // An episode queues like a song; a show opens its page of episodes.
+        Item::Show(s) => {
+            if s.episode {
+                v.extend([PlayNext, PlayLast]);
+            } else if catalog.is_some() {
+                v.push(Open);
+            }
+        }
     }
     v
+}
+
+/// The menu's choices with Pin or Unpin after them for what can be pinned (a library song,
+/// album, playlist or artist), by whether it is `pinned`.
+pub fn with_pin(mut choices: Vec<Choice>, item: &Item, pinned: bool) -> Vec<Choice> {
+    if prestissimo_apple::pins::pin_id(item).is_some() {
+        choices.push(if pinned { Choice::Unpin } else { Choice::Pin });
+    }
+    choices
 }
 
 /// What Copy Link puts on the clipboard for an item: its link on music.apple.com for the
@@ -474,11 +551,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match self.view {
             View::Search => match &self.search.album {
                 Some(a) => a.open.song(a.open.cursor.selected).cloned().map(Item::Song),
-                None => match self.search.row(self.search.cursor.selected)? {
-                    SearchRow::Library(s) | SearchRow::Catalog(s) => Some(Item::Song(s.clone())),
-                    SearchRow::Album(a) | SearchRow::CatalogAlbum(a) => Some(Item::Album(a.clone())),
-                    _ => None,
-                },
+                // Whatever the row holds: a song, album, artist, playlist, station, show or
+                // category (see crate::app::search).
+                None => self.search.item_at(self.search.cursor.selected),
             },
             View::Songs => self.songs.row(self.songs.cursor.selected).cloned().map(Item::Song),
             View::Albums => match &self.albums.open {
@@ -494,12 +569,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// What `.` opens the menu for: the item under the cursor, else the playing song.
+    /// What `.` opens the menu for: the item under the cursor, else the playing song. A radio
+    /// entry of the queue (a live station, an episode) is shown as the station or episode it is,
+    /// never as a song.
     pub(crate) fn action_target(&self) -> Option<Target> {
         if let Some(item) = self.selected_item() {
-            return Some(Target { item, now_playing: false });
+            return Some(Target { item: self.as_radio(item), now_playing: false });
         }
-        self.queue.current().map(|s| Target { item: Item::Song(s.clone()), now_playing: true })
+        self.queue.current().map(|s| Target { item: self.as_radio(Item::Song(s.clone())), now_playing: true })
+    }
+
+    /// A radio queue entry as its station or episode; anything else as it is.
+    fn as_radio(&self, item: Item) -> Item {
+        match item {
+            Item::Song(s) if radio_song(&s) => radio_item(&s, self.is_live(&s)),
+            other => other,
+        }
     }
 
     /// The rating cached for an item (None when not known).
@@ -515,7 +600,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.status = Some("Nothing selected and nothing playing".into());
             return;
         };
-        let choices = choices(&target.item, self.item_rating(&target.item));
+        let choices = with_pin(choices(&target.item, self.item_rating(&target.item)), &target.item, self.pinned(&target.item));
         if choices.is_empty() {
             self.status = Some(format!("Nothing to do with {}", quoted(&target.item)));
             return;
@@ -668,11 +753,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Choice::DeleteFromLibrary => self.actions.mode = Mode::Confirm(target),
             Choice::AddToPlaylist => self.open_picker(target),
             Choice::GoToArtist => match &target.item {
-                // An artist's own page needs no lookup.
+                // An artist's own page needs no lookup; one known by name only shows what the
+                // library holds of them.
                 Item::Artist(a) => {
                     if let Some(id) = nonempty(a.catalog_id.as_deref()) {
                         let key = format!("artist:{id}");
                         self.open_page(&key);
+                    } else {
+                        let a = a.clone();
+                        self.open_library_artist(a);
                     }
                 }
                 _ => {
@@ -698,7 +787,36 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Choice::CopyLink => {
                 self.ask_worker(Request::CopyLink(target.item), "Copying the link...".into());
             }
+            Choice::Pin => {
+                self.ask_worker(Request::Pin(target.item), format!("Pinning {name}..."));
+            }
+            Choice::Unpin => {
+                self.ask_worker(Request::Unpin(target.item), format!("Unpinning {name}..."));
+            }
+            Choice::Open => self.open_item(target.item),
         }
+    }
+
+    /// Whether a library item is among the pins (the Pins shelf of the library's Recently Added
+    /// page, when it has been read this session).
+    fn pinned(&self, item: &Item) -> bool {
+        let Some(id) = prestissimo_apple::pins::pin_id(item) else { return false };
+        let shelf = self
+            .pages
+            .roots
+            .iter()
+            .filter(|p| p.key == super::pages::RECENTLY_ADDED)
+            .flat_map(|p| &p.page.shelves)
+            .find(|s| s.title == crate::browse_worker::PINS);
+        shelf.is_some_and(|s| s.items.iter().any(|i| prestissimo_apple::pins::pin_id(i) == Some(id)))
+    }
+
+    /// `F` on an artist's page (SEARCH track): Favourite, or Remove from Favourites when the
+    /// artist is known to be one; the rating is asked about too, for the menu.
+    pub(crate) fn toggle_favourite(&mut self, item: Item) {
+        let choice = if self.item_rating(&item) == Rating::Love { Choice::Unfavourite } else { Choice::Favourite };
+        self.ask_rating(&item);
+        self.choose(Target { item, now_playing: false }, choice);
     }
 
     /// The songs of an item when the library has them at hand (a song itself, a library album's
@@ -706,6 +824,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn local_songs(&self, item: &Item) -> Option<Vec<Song>> {
         match item {
             Item::Song(s) => Some(vec![s.clone()]),
+            Item::Show(e) if e.episode => Some(vec![super::pages::episode_song(e)]),
             Item::Album(a) if a.library_id.is_some() => self.catalog.album_songs(a).ok().filter(|v| !v.is_empty()),
             Item::Playlist(p) if p.library_id.is_some() => self.catalog.playlist_songs(p).ok().filter(|v| !v.is_empty()),
             _ => None,
@@ -823,6 +942,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.queue_songs(songs, next);
             }
             Outcome::Rated { key, rating } => self.remember_rating(key, rating),
+            // The pins changed: the library's pages are read afresh (no library sync needed).
+            Outcome::PinsChanged => self.library_pages_changed(),
             Outcome::RatingsFailed(keys) => {
                 for k in &keys {
                     self.actions.asked.remove(k);
@@ -841,11 +962,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// accordingly (the selection stays on the same entry).
     fn remember_rating(&mut self, key: String, rating: Rating) {
         self.actions.asked.remove(&key);
+        let pinned = match &self.actions.mode {
+            Mode::Menu(m) => self.pinned(&m.target.item),
+            _ => false,
+        };
         if let Mode::Menu(m) = &mut self.actions.mode {
             if rating_key(&m.target.item).as_deref() == Some(key.as_str()) {
                 let same = |c: Choice| if c == Choice::Unfavourite { Choice::Favourite } else { c };
                 let was = m.choices.get(m.selected).copied().map(same);
-                m.choices = choices(&m.target.item, rating);
+                m.choices = with_pin(choices(&m.target.item, rating), &m.target.item, pinned);
                 m.selected = was
                     .and_then(|w| m.choices.iter().position(|&c| same(c) == w))
                     .unwrap_or(m.selected)
@@ -967,6 +1092,9 @@ pub enum Request {
     GoToAlbum(Song),
     CreateStation(Item),
     CopyLink(Item),
+    /// Pins or unpins a library item.
+    Pin(Item),
+    Unpin(Item),
 }
 
 /// An answer that carries data, taken in by the app when the `ActionDone` after it arrives.
@@ -984,6 +1112,8 @@ pub enum Outcome {
     Rated { key: String, rating: Rating },
     /// Reading these ratings failed (they may be asked again later).
     RatingsFailed(Vec<String>),
+    /// A pin was added or removed.
+    PinsChanged,
 }
 
 /// What the worker answers one request with, in order.
@@ -1015,6 +1145,11 @@ pub trait Doer: Send + 'static {
     /// The account's storefront ("us").
     fn storefront(&mut self) -> Result<String, String>;
     fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String>;
+    /// Pins (`pin`) or unpins a library item. Only the real Apple Music does; fakes refuse.
+    fn pin(&mut self, item: &Item, pin: bool) -> Result<(), String> {
+        let _ = (item, pin);
+        Err("pins are not available here".into())
+    }
 }
 
 fn done(message: impl Into<String>, library_changed: bool) -> Reply {
@@ -1025,7 +1160,7 @@ fn done(message: impl Into<String>, library_changed: bool) -> Reply {
 fn rated(kind: Rated, key: String, rating: Rating) -> Reply {
     match kind {
         Rated::Song => Reply::Rating { song_id: key, rating },
-        Rated::Album | Rated::Playlist => Reply::Outcome(Outcome::Rated { key, rating }),
+        Rated::Album | Rated::Playlist | Rated::Artist => Reply::Outcome(Outcome::Rated { key, rating }),
     }
 }
 
@@ -1045,8 +1180,44 @@ fn resolve_songs<D: Doer + ?Sized>(doer: &mut D, item: &Item, songs: Option<Vec<
     }
 }
 
+/// The radio entry (a live station or an episode kept as a song) a request would write or look up
+/// as a song, if it names one: such a request is refused, never sent to Apple Music.
+fn radio_in(request: &Request) -> Option<&Song> {
+    let item = match request {
+        Request::Rate { item, .. }
+        | Request::AddToLibrary(item)
+        | Request::DeleteFromLibrary(item)
+        | Request::AddToPlaylist { item, .. }
+        | Request::CreatePlaylist { item, .. }
+        | Request::GoToArtist(item)
+        | Request::CreateStation(item)
+        | Request::CopyLink(item)
+        | Request::Pin(item)
+        | Request::Unpin(item) => item,
+        Request::Credits(song) | Request::GoToAlbum(song) => return Some(song).filter(|s| radio_song(s)),
+        Request::Ratings { .. } | Request::Enqueue { .. } => return None,
+    };
+    match item {
+        Item::Song(s) if radio_song(s) => Some(s),
+        _ => None,
+    }
+}
+
 /// Carries out one request with `doer`: the replies, in the order the app gets them.
 pub fn answer<D: Doer + ?Sized>(doer: &mut D, request: Request) -> Vec<Reply> {
+    if let Some(song) = radio_in(&request) {
+        return vec![done(format!("\"{}\" is radio, not a song: that is not available for it", song.name), false)];
+    }
+    let request = match request {
+        // Radio among the songs given for a playlist never goes to Apple Music.
+        Request::AddToPlaylist { playlist, item, songs } => {
+            Request::AddToPlaylist { playlist, item, songs: songs.map(|v| v.into_iter().filter(|s| !radio_song(s)).collect()) }
+        }
+        Request::CreatePlaylist { name, item, songs } => {
+            Request::CreatePlaylist { name, item, songs: songs.map(|v| v.into_iter().filter(|s| !radio_song(s)).collect()) }
+        }
+        other => other,
+    };
     match request {
         Request::Ratings { kind, ids } => match doer.ratings(kind, &ids) {
             Ok(found) => {
@@ -1183,6 +1354,17 @@ pub fn answer<D: Doer + ?Sized>(doer: &mut D, request: Request) -> Vec<Reply> {
                 },
             }
         }
+        Request::Pin(item) => pin_replies(doer, &item, true),
+        Request::Unpin(item) => pin_replies(doer, &item, false),
+    }
+}
+
+/// What Pin (`pin`) or Unpin answers: the pages to read afresh, then what happened.
+fn pin_replies<D: Doer + ?Sized>(doer: &mut D, item: &Item, pin: bool) -> Vec<Reply> {
+    let (verb, name) = (if pin { "pin" } else { "unpin" }, quoted(item));
+    match doer.pin(item, pin) {
+        Ok(()) => vec![Reply::Outcome(Outcome::PinsChanged), done(format!("{}ned {name}", if pin { "Pin" } else { "Unpin" }), false)],
+        Err(why) => vec![done(format!("Could not {verb} {name}: {why}"), false)],
     }
 }
 
@@ -1240,18 +1422,17 @@ pub fn start_with<D: Doer>(mut doer: D, notifier: Notifier) -> (Sender<Request>,
 /// sign-in Apple refused is dropped, so the next request reads the token again.
 #[derive(Default)]
 pub struct AppleDoer {
-    client: Option<prestissimo_apple::Client>,
+    /// Made again once the sign-in changed (see [`crate::signin::Kept`]): no write ever goes to
+    /// an account the user signed out of.
+    client: crate::signin::Kept<prestissimo_apple::Client>,
 }
 
 impl AppleDoer {
     fn with<T>(&mut self, f: impl FnOnce(&prestissimo_apple::Client) -> anyhow::Result<T>) -> Result<T, String> {
-        let client = match self.client.take() {
-            Some(c) => c,
-            None => prestissimo_apple::Client::new().map_err(|e| reason(&e))?,
-        };
+        let (client, stamp) = self.client.take_or(|| prestissimo_apple::Client::new().map_err(|e| reason(&e)))?;
         let result = f(&client);
         if !result.as_ref().err().is_some_and(refused_sign_in) {
-            self.client = Some(client);
+            self.client.keep(client, stamp);
         }
         result.map_err(|e| reason(&e))
     }
@@ -1288,6 +1469,7 @@ pub fn ratings_path(kind: Rated, id: &str) -> &'static str {
         Rated::Album => "/v1/me/ratings/albums",
         Rated::Playlist if id.starts_with("p.") => "/v1/me/ratings/library-playlists",
         Rated::Playlist => "/v1/me/ratings/playlists",
+        Rated::Artist => "/v1/me/ratings/artists",
     }
 }
 
@@ -1341,7 +1523,16 @@ impl Doer for AppleDoer {
         self.with(|c| read_ratings(&mut |path, ids| c.api_get(path, &[("ids", ids)]), kind, ids))
     }
     fn rate(&mut self, item: &Item, rating: Rating) -> Result<(), String> {
-        self.with(|c| c.rate(item, rating))
+        self.with(|c| match item {
+            // An artist is a Favourite or not, through the web app's favourites endpoint (SEARCH
+            // track); there is no Suggest Less for one.
+            Item::Artist(a) => match (nonempty(a.catalog_id.as_deref()), rating) {
+                (_, Rating::Dislike) => anyhow::bail!("an artist cannot be suggested less"),
+                (Some(id), rating) => c.favourite_artist(id, rating == Rating::Love),
+                (None, _) => anyhow::bail!("this artist is not on Apple Music"),
+            },
+            _ => c.rate(item, rating),
+        })
     }
     fn add_to_library(&mut self, item: &Item) -> Result<(), String> {
         self.with(|c| c.add_to_library(item))
@@ -1380,6 +1571,9 @@ impl Doer for AppleDoer {
     }
     fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
         copy_to_clipboard(text)
+    }
+    fn pin(&mut self, item: &Item, pin: bool) -> Result<(), String> {
+        self.with(|c| if pin { c.pin(item) } else { c.unpin(item) })
     }
 }
 
@@ -1592,11 +1786,58 @@ mod tests {
         assert_eq!(choices(&catalog_playlist, Rating::Love), [PlayNext, PlayLast, Unfavourite, SuggestLess, AddToLibrary, AddToPlaylist, CopyLink]);
 
         let artist = Item::Artist(Artist { catalog_id: Some("77".into()), name: "Made Up Band".into(), ..Artist::default() });
-        assert_eq!(choices(&artist, Rating::None), [GoToArtist, CreateStation, CopyLink]);
+        assert_eq!(choices(&artist, Rating::None), [Favourite, GoToArtist, CreateStation, CopyLink]);
+        assert_eq!(choices(&artist, Rating::Love), [Unfavourite, GoToArtist, CreateStation, CopyLink]);
+        // A library artist known by name only goes to what the library holds of them.
+        assert_eq!(choices(&Item::Artist(Artist { name: "Library Only".into(), ..Artist::default() }), Rating::None), [GoToArtist]);
         assert!(choices(&Item::Artist(Artist::default()), Rating::None).is_empty());
         let station = Item::Station(Station { id: "ra.1".into(), name: "Made Up Radio".into(), ..Station::default() });
         assert_eq!(choices(&station, Rating::None), [CopyLink]);
         assert!(choices(&Item::Station(Station::default()), Rating::None).is_empty());
+        // A browse category and a radio show open; an episode queues.
+        let category = Item::Category(prestissimo_apple::browse::Category { id: "20".into(), name: "Made Up Genre".into(), ..Default::default() });
+        assert_eq!(choices(&category, Rating::None), [Open]);
+        let show = Item::Show(Show { id: "9100".into(), name: "Made Up Show".into(), ..Show::default() });
+        assert_eq!(choices(&show, Rating::None), [Open]);
+        let episode = Item::Show(Show { id: "ra.ep".into(), name: "Episode".into(), episode: true, ..Show::default() });
+        assert_eq!(choices(&episode, Rating::None), [PlayNext, PlayLast]);
+        // A radio entry of the queue kept as a song: never a song's choices. An episode (it has a
+        // length) queues; a live broadcast has nothing.
+        let live = Item::Song(Song { catalog_id: Some("ra.978194965".into()), name: "Made Up Live".into(), ..Song::default() });
+        assert!(choices(&live, Rating::None).is_empty());
+        let queued_episode = Item::Song(Song { catalog_id: Some("ra.ep".into()), duration_ms: 3_600_000, ..Song::default() });
+        assert_eq!(choices(&queued_episode, Rating::None), [PlayNext, PlayLast]);
+        assert_eq!(rated_kind(&live), None, "radio has no rating to ask about");
+    }
+
+    #[test]
+    fn radio_entries_are_never_written_or_looked_up_as_songs() {
+        let mut d = FakeDoer::default();
+        let live = Song { catalog_id: Some("ra.978194965".into()), name: "Made Up Live".into(), ..Song::default() };
+        let item = Item::Song(live.clone());
+        let playlist = Playlist { library_id: Some("p.1".into()), name: "Mine".into(), ..Playlist::default() };
+        for request in [
+            Request::Rate { item: item.clone(), rating: Rating::Love },
+            Request::AddToLibrary(item.clone()),
+            Request::DeleteFromLibrary(item.clone()),
+            Request::AddToPlaylist { playlist: playlist.clone(), item: item.clone(), songs: None },
+            Request::CreatePlaylist { name: "New".into(), item: item.clone(), songs: None },
+            Request::Credits(live.clone()),
+            Request::GoToArtist(item.clone()),
+            Request::GoToAlbum(live.clone()),
+            Request::CreateStation(item.clone()),
+            Request::CopyLink(item.clone()),
+            Request::Pin(item.clone()),
+            Request::Unpin(item.clone()),
+        ] {
+            let replies = answer(&mut d, request.clone());
+            assert!(matches!(replies.as_slice(), [Reply::Done { message, library_changed: false }] if message.contains("is radio")), "{request:?}: {replies:?}");
+        }
+        assert!(d.calls.is_empty(), "nothing reached Apple Music: {:?}", d.calls);
+        // Radio among the songs given for a playlist is left out.
+        let real = song(5, false);
+        let _ = answer(&mut d, Request::AddToPlaylist { playlist, item: Item::Song(real.clone()), songs: Some(vec![live, real]) });
+        assert_eq!(d.calls, ["add_to_playlist p.1 1"]);
     }
 
     #[test]
@@ -2278,6 +2519,26 @@ mod tests {
             assert!(Instant::now() < until, "the worker answers");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn favourite_artist_goes_to_the_worker_and_the_artists_rating_comes_back() {
+        // SEARCH track: an artist on Apple Music is a Favourite or not (no Suggest Less).
+        let band = Item::Artist(Artist { catalog_id: Some("77".into()), name: "Made Up Band".into(), ..Artist::default() });
+        let mut d = FakeDoer::default();
+        assert_eq!(
+            answer(&mut d, Request::Rate { item: band.clone(), rating: Rating::Love }),
+            [Reply::Outcome(Outcome::Rated { key: "77".into(), rating: Rating::Love }), msg("Added \"Made Up Band\" to Favourites", false)]
+        );
+        assert_eq!(
+            answer(&mut d, Request::Rate { item: band.clone(), rating: Rating::None }),
+            [Reply::Outcome(Outcome::Rated { key: "77".into(), rating: Rating::None }), msg("Removed \"Made Up Band\" from Favourites", false)]
+        );
+        assert_eq!(d.calls, ["rate Made Up Band Love", "rate Made Up Band None"]);
+        assert_eq!(rated_kind(&band), Some(Rated::Artist));
+        assert_eq!(rating_key(&band).as_deref(), Some("77"));
+        assert_eq!(ratings_path(Rated::Artist, "77"), "/v1/me/ratings/artists");
+        assert_eq!(rated_kind(&Item::Artist(Artist { name: "Library Only".into(), ..Artist::default() })), None);
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod album_search;
 mod apple_source;
 mod codec;
 mod fold;
+mod name_search;
 mod rank;
 mod schema;
 mod search;
@@ -40,7 +41,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-pub use prestissimo_apple::{Album, Playlist, Song};
+pub use prestissimo_apple::{Album, Artist, Playlist, Song};
 pub use fold::fold;
 
 /// What a sync reads from. Implemented for `prestissimo_apple::Client` by the app; tests use fakes.
@@ -92,6 +93,9 @@ pub struct Library {
     conn: Connection,
     /// The albums as album search reads them, built on its first use (see `album_search.rs`).
     album_index: std::cell::RefCell<Option<album_search::AlbumIndex>>,
+    /// The artists' and playlists' names as artist and playlist search read them (see
+    /// `name_search.rs`), built on their first use.
+    name_index: std::cell::RefCell<Option<name_search::NameIndex>>,
 }
 
 impl std::fmt::Debug for Library {
@@ -184,7 +188,7 @@ impl Library {
             );
         }
         rank::register(&conn)?;
-        Ok(Library { conn, album_index: Default::default() })
+        Ok(Library { conn, album_index: Default::default(), name_index: Default::default() })
     }
 
     /// Runs `f` on one consistent snapshot of the database, after checking inside that snapshot
@@ -258,7 +262,7 @@ impl Library {
         schema::configure(&conn)?;
         schema::ensure(&mut conn)?;
         rank::register(&conn)?;
-        Ok(Library { conn, album_index: Default::default() })
+        Ok(Library { conn, album_index: Default::default(), name_index: Default::default() })
     }
 
     /// Replaces the whole library with what `source` returns. Everything is fetched first, then
@@ -273,6 +277,7 @@ impl Library {
         // This connection's own commits leave its `data_version` as it was: the album index
         // cannot notice them, so it is dropped here (rebuilt by the next album search).
         *self.album_index.get_mut() = None;
+        *self.name_index.get_mut() = None;
         stats
     }
 
@@ -303,6 +308,22 @@ impl Library {
     /// about a page of albums only looks them up in memory.
     pub fn owned_albums(&self, albums: &[Album]) -> Result<Vec<bool>> {
         album_search::owned(&self.conn, &self.album_index, albums)
+    }
+
+    /// Up to `limit` library artists whose name matches every whitespace-separated term of
+    /// `query` as a prefix of a word, with the folding of [`Library::search`]: the names the
+    /// library's songs and albums go under (a song's album artist, else its artist; an album's
+    /// artist), one per folded name. An exact name first, then shorter names. The artists carry
+    /// only their name (the mirror holds no artist ids). An empty query, or one with more than
+    /// 32 distinct terms, returns nothing.
+    pub fn search_artists(&self, query: &str, limit: usize) -> Result<Vec<Artist>> {
+        name_search::artists(&self.conn, &self.name_index, query, limit)
+    }
+
+    /// Up to `limit` library playlists whose name matches every term of `query`, as
+    /// [`Library::search_artists`] matches artists.
+    pub fn search_playlists(&self, query: &str, limit: usize) -> Result<Vec<Playlist>> {
+        name_search::playlists(&self.conn, &self.name_index, query, limit)
     }
 
     /// One page of the library in the given order.

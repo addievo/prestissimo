@@ -22,16 +22,23 @@
 //! songs, and more are asked for while at most [`STATION_AHEAD`] are left, so playback never
 //! stops; Autoplay stays out of its way meanwhile.
 //!
+//! A live station (Apple Music 1 and friends) is one queue entry under the station's own id,
+//! which the engine plays through its radio path (see prestissimo_apple::radio): the now-playing
+//! bar says LIVE, it cannot seek, and pausing stops it, so playing it again joins the broadcast
+//! live ([`App::stop_live`]). A radio show opens its page (`show:<id>`: its episodes and more);
+//! an episode plays like a song, seekable, the shelf's episodes after it.
+//!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
 
-use super::{playable, App, Cursor, ListRef, Nav, PlayState, View, SEARCH_LIMIT};
+use super::{playable, App, Cursor, Hold, ListRef, Nav, PlayState, View, SEARCH_LIMIT};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::sidebar::Entry;
 use crossterm::event::KeyCode;
-use prestissimo_apple::browse::{Item, Page, Shelf, Station};
+use prestissimo_apple::browse::{Item, Page, Shelf, Show, Station};
 use prestissimo_apple::{Album, Artist, Playlist, Song};
+use prestissimo_protocol::Command;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,8 +78,10 @@ pub const TRACKS: &str = "Tracks";
 
 /// Said where a page or station needs Apple Music and no browse source is hooked up.
 pub const NOT_CONNECTED: &str = "Apple Music is not connected";
-/// Said for a live station (a broadcast, not a stream of songs).
-pub const LIVE_RADIO: &str = "Live radio stations cannot be played yet";
+/// Said when a live station is asked to seek: a broadcast plays on where it is.
+pub const LIVE_SEEK: &str = "Live radio plays on: it cannot be rewound or skipped ahead";
+/// How a radio show's page key starts ("show:<id>": its episodes, albums and similar shows).
+pub const SHOW: &str = "show:";
 /// How the browse worker's status line message starts when a station's songs could not be
 /// fetched ("Station: offline"); the app puts the station's name in its place when the (empty)
 /// answer follows.
@@ -361,6 +370,28 @@ impl PageView {
         self.load == Load::Loading || self.refreshing
     }
 
+    /// Hide explicit songs turned on: the explicit songs leave the track list and the shelves at
+    /// once, and a block left empty goes (the cursor stays on its block when that is still there).
+    pub(crate) fn drop_explicit(&mut self) {
+        let was = self.blocks.get(self.sel).copied();
+        self.tracks.retain(|s| !s.explicit);
+        for shelf in &mut self.page.shelves {
+            shelf.items.retain(|i| !matches!(i, Item::Song(s) if s.explicit));
+        }
+        let (tracks, shelves) = (&self.tracks, &self.page.shelves);
+        self.blocks.retain(|b| match b {
+            Block::Link => true,
+            Block::Tracks => !tracks.is_empty(),
+            Block::Shelf(i) | Block::List(i) => shelves.get(*i).is_some_and(|s| !s.items.is_empty()),
+        });
+        if let Some(i) = was.and_then(|b| self.blocks.iter().position(|x| *x == b)) {
+            self.sel = i;
+        }
+        let c = &mut self.tracks_cursor;
+        c.selected = c.selected.min(self.tracks.len().saturating_sub(1));
+        c.top = c.top.min(c.selected);
+    }
+
     /// Apple's answer arrived: its blocks are laid out. A refresh keeps the cursor where it was
     /// (the app fits it to the new page); a first answer starts at the top.
     pub fn apply(&mut self, mut page: Page, now: Instant) {
@@ -467,6 +498,21 @@ impl PageView {
             Item::Song(s) => Some(s),
             _ => None,
         }
+    }
+
+    /// The episodes of the selected shelf from item `i` on, as songs to queue.
+    pub fn shelf_episodes_from(&self, i: usize) -> Vec<Arc<Song>> {
+        let Some(shelf) = self.selected_shelf().and_then(|s| self.page.shelves.get(s)) else { return Vec::new() };
+        shelf
+            .items
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|it| match it {
+                Item::Show(e) if e.episode => Some(Arc::new(episode_song(e))),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The playable songs of the selected shelf from item `i` on.
@@ -755,11 +801,41 @@ pub struct Pages {
     pub station: Option<StationPlay>,
     /// How long a section page is shown before it is asked for again ([`PAGE_LIFE`]).
     pub life: Duration,
+    /// The live stations played this session, by id: their queue entries are broadcasts (LIVE,
+    /// no seeking, no end).
+    pub live: HashSet<String>,
 }
 
 impl Default for Pages {
     fn default() -> Self {
-        Pages { roots: Vec::new(), stack: Vec::new(), station: None, life: PAGE_LIFE }
+        Pages { roots: Vec::new(), stack: Vec::new(), station: None, life: PAGE_LIFE, live: HashSet::new() }
+    }
+}
+
+/// A live station as its queue entry: the station's id (the engine plays it as a broadcast), its
+/// name, and what it is under it.
+pub fn live_song(station: &Station) -> Song {
+    let line = station.subtitle.trim();
+    Song {
+        catalog_id: Some(station.id.clone()),
+        name: station.name.clone(),
+        artist: if line.is_empty() { "Live radio".into() } else { line.to_string() },
+        artwork: station.artwork.clone(),
+        ..Song::default()
+    }
+}
+
+/// A radio show's episode as a song to queue: its id (the engine plays it through its radio
+/// path), its name, the show it belongs to, its length.
+pub fn episode_song(episode: &Show) -> Song {
+    Song {
+        catalog_id: Some(episode.id.clone()),
+        name: episode.name.clone(),
+        artist: episode.subtitle.clone(),
+        album: "Radio episode".into(),
+        duration_ms: episode.duration_ms.map_or(0, |ms| ms.min(u32::MAX as u64) as u32),
+        artwork: episode.artwork.clone(),
+        ..Song::default()
     }
 }
 
@@ -912,6 +988,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The sidebar row of where the user is: the playlist open in the Playlists view when it is
     /// one of the sidebar's, else the view.
     pub fn sidebar_current(&self) -> usize {
+        // Settings over the view (see crate::settings).
+        if self.settings_open() {
+            return self.sidebar.settings_row();
+        }
         if self.view == View::Playlists {
             if let Some(o) = &self.playlists.open {
                 if let Some(i) = self.sidebar.playlists.iter().position(|p| same_playlist(p, &o.item)) {
@@ -1048,6 +1128,33 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// Hide explicit songs changed (`hide`: now on). The pages Apple Music sent lose their
+    /// explicit songs at once when it is on (the section pages and those opened on top, so an
+    /// artist page's `P` and `S` never play one). Either way they are asked for again: the pages
+    /// opened on top now (with it off that brings the explicit songs back), the section pages
+    /// when next shown. The browse worker remembers them, so that is quick.
+    pub(crate) fn explicit_changed(&mut self, hide: bool) {
+        let browse = &mut self.browse;
+        for p in self.pages.roots.iter_mut().filter(|p| !p.local) {
+            if hide {
+                p.drop_explicit();
+            }
+            p.loaded_at = None;
+        }
+        for p in self.pages.stack.iter_mut().filter(|p| !p.local) {
+            if hide {
+                p.drop_explicit();
+            }
+            p.loaded_at = None;
+            if p.load == Load::Ready && !p.refreshing {
+                p.refreshing = true;
+                ask_page(browse, p);
+            }
+        }
+        self.fit_pages();
+        self.dirty = true;
+    }
+
     /// `r` on a page that could not be loaded: asked for again.
     fn retry_page(&mut self) {
         let (page, browse) = self.shown_with_source();
@@ -1150,6 +1257,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let row = self.sidebar.playlist_row(i);
                 self.sidebar.point_at(row, rows);
             }
+            // Settings, over the view (see crate::settings).
+            Some(Entry::Settings) => self.open_settings(),
             Some(Entry::Heading(_) | Entry::Gap) | None => return,
         }
         self.sidebar.focused = false;
@@ -1193,6 +1302,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::PageDown => self.shown_page_mut().map(|p| p.page_down(h, w)).is_some(),
             KeyCode::Char('g') | KeyCode::Home => self.shown_page_mut().map(PageView::first).is_some(),
             KeyCode::Char('G') | KeyCode::End => self.shown_page_mut().map(PageView::last).is_some(),
+            // An artist's page: P and S play their top songs, F favourites them (see
+            // crate::app::search).
+            KeyCode::Char('P' | 'S' | 'F') => self.artist_page_key(code),
             _ => false,
         };
         if handled {
@@ -1253,9 +1365,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 None => self.status = Some(format!("{} has no page on Apple Music", a.name)),
             },
             Item::Station(s) => self.play_station(s),
-            // Built by the search track (a genre's or a room's page) and the radio track.
-            Item::Category(c) => self.status = Some(format!("{} cannot be opened yet", c.name)),
-            Item::Show(s) => self.status = Some(format!("{} cannot be played yet", s.name)),
+            // A genre's page (its charts and room), the charts, or a room (see crate::app::search).
+            Item::Category(c) => self.open_category(c),
+            // An episode plays (the shelf's episodes after it); a show opens its page.
+            Item::Show(s) if s.episode => self.play_episodes(s),
+            Item::Show(s) => self.open_page_labelled(&format!("{SHOW}{}", s.id), &s.name),
         }
         self.dirty = true;
     }
@@ -1311,7 +1425,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// An artist from the library's Artists: their albums and songs in the library, and a line
     /// to their page on Apple Music.
-    fn open_library_artist(&mut self, artist: Artist) {
+    pub(crate) fn open_library_artist(&mut self, artist: Artist) {
         let name = artist.name.trim().to_string();
         let folded = fold(&name);
         let same = |s: &str| fold(s) == folded;
@@ -1363,19 +1477,66 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     None
                 }
             },
+            // An episode queues like a song.
+            Item::Show(e) if e.episode => Some(vec![Arc::new(episode_song(&e))]),
             Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => None,
         }
+    }
+
+    // ---- radio: live stations and episodes ----
+
+    /// Plays an episode like a song: it, then the episodes after it on its shelf (only it when it
+    /// is not on the shelf shown, from the actions menu say).
+    fn play_episodes(&mut self, episode: Show) {
+        let here = self.shown_page().and_then(|p| {
+            let i = p.selected_item_index()?;
+            matches!(p.item(), Some(Item::Show(e)) if e.id == episode.id).then(|| p.shelf_episodes_from(i))
+        });
+        let songs = here.filter(|s| !s.is_empty()).unwrap_or_else(|| vec![Arc::new(episode_song(&episode))]);
+        self.play_all(songs, false);
+    }
+
+    /// Plays a live station: the queue becomes the broadcast alone (the engine joins it live).
+    fn play_live(&mut self, station: Station) {
+        self.pages.live.insert(station.id.clone());
+        self.play_all(vec![Arc::new(live_song(&station))], false);
+        self.status = Some(format!("{}: live", station.name));
+        self.status_sticky = false;
+    }
+
+    /// Whether a queue entry is a live broadcast (a live station played this session).
+    pub(crate) fn is_live(&self, song: &Song) -> bool {
+        song.catalog_id.as_ref().is_some_and(|id| self.pages.live.contains(id))
+    }
+
+    /// Whether the queue's current entry is a live broadcast (LIVE in the now-playing bar).
+    pub fn playing_live(&self) -> bool {
+        self.queue.current().is_some_and(|s| self.is_live(s))
+    }
+
+    /// Space on a live broadcast: it stops (the engine lets the stream go) and shows paused;
+    /// playing it again joins it live, where the broadcast is then.
+    pub(crate) fn stop_live(&mut self) {
+        if self.send(Command::Stop) {
+            let p = &mut self.player;
+            p.position = p.shown;
+            p.at = None;
+            p.state = PlayState::Paused;
+            p.hold = Hold::Released;
+            p.report_due = None;
+        }
+        self.dirty = true;
     }
 
     // ---- stations ----
 
     /// Plays an algorithmic station: its first songs are asked for, and when they come the queue
-    /// becomes them (what plays now plays on meanwhile). A live station cannot be played yet,
-    /// and says so.
+    /// becomes them (what plays now plays on meanwhile). A live station plays at once, as a
+    /// broadcast ([`App::play_live`]).
     pub(crate) fn start_station(&mut self, station: Station) {
         self.dirty = true;
         if station.live {
-            self.status = Some(LIVE_RADIO.into());
+            self.play_live(station);
             return;
         }
         let Some(ask) = self.browse.as_mut() else {
@@ -1397,11 +1558,31 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// [`STATION_DRY_LIMIT`] empty answers. Why a request failed (the worker's
     /// [`STATION_FAILED`] word, just before) stays on the status line under the station's name.
     pub(crate) fn station_songs(&mut self, station_id: String, songs: Vec<Song>) {
+        // Hide explicit songs: a batch that held only explicit songs is not the station running
+        // dry; it is asked again at once (counted, so a station of nothing else still ends).
+        let sent = songs.len();
+        let songs = self.without_explicit(songs);
+        let all_explicit = sent > 0 && songs.is_empty();
         let Some(st) = self.pages.station.as_mut() else { return };
         if !st.pending || st.station.id != station_id {
             return;
         }
         st.pending = false;
+        if all_explicit {
+            st.dry += 1;
+            self.dirty = true;
+            if st.dry < STATION_DRY_LIMIT {
+                if let Some(ask) = self.browse.as_mut() {
+                    ask(BrowseRequest::StationTracks(station_id));
+                    st.pending = true;
+                    return;
+                }
+            }
+            let name = st.station.name.clone();
+            self.pages.station = None;
+            self.background_status(format!("{name}: every song it sent is explicit, and Hide explicit songs is on"));
+            return;
+        }
         let resume = std::mem::take(&mut st.resume);
         let started = st.started;
         let mut known: HashSet<String> =
@@ -1688,8 +1869,9 @@ mod tests {
             t.ch(d);
             assert_eq!(t.a.view(), v, "{d}");
         }
-        // The section pages were asked for once each, as they were first shown.
-        assert_eq!(t.take_asked(), [page(HOME), page(NEW), page(RADIO), page(ARTISTS)]);
+        // The section pages were asked for once each, as they were first shown (and the search
+        // view's browse categories, its box being empty).
+        assert_eq!(t.take_asked(), [page(HOME), page(NEW), page(RADIO), page(crate::app::search::LANDING), page(ARTISTS)]);
         t.ch('/');
         for c in "99 luft".chars() {
             t.ch(c);
@@ -1764,9 +1946,11 @@ mod tests {
         assert_eq!(t.a.view(), View::Playlists);
         assert_eq!(t.a.playlists.open.as_ref().map(|o| o.item.name.as_str()), Some("Chill"));
         assert_eq!(t.a.sidebar_current(), row, "the sidebar marks the open playlist");
-        // To the end: Queue, below the playlists.
+        // To the end: Settings at the bottom, then Queue above it, below the playlists.
         t.key(KeyCode::Tab);
         t.ch('G');
+        assert_eq!(t.a.sidebar.entry(t.a.sidebar.cursor.selected), Some(Entry::Settings));
+        t.key(KeyCode::Up);
         assert_eq!(t.a.sidebar.entry(t.a.sidebar.cursor.selected), Some(Entry::View(View::Queue)));
         t.key(KeyCode::Enter);
         assert_eq!(t.a.view(), View::Queue);
@@ -1948,13 +2132,15 @@ mod tests {
         assert_eq!(t.take_asked(), [page("artist:ar1")]);
         assert_eq!(t.page().title(), "Made Up Artist");
         t.key(KeyCode::Esc);
-        // The live station: a plain message, nothing asked, nothing played.
+        // The live station plays at once, as a broadcast: nothing asked of the browse source.
         t.to_block(4);
         t.key(KeyCode::Right);
         t.key(KeyCode::Enter);
-        assert_eq!(t.a.status(), Some(LIVE_RADIO));
+        assert_eq!(t.a.status(), Some("Station ra.live: live"));
         assert!(t.take_asked().is_empty());
         assert!(t.a.pages.station.is_none());
+        assert_eq!(t.queue_ids(), ["ra.live"]);
+        assert!(t.a.playing_live());
         // The algorithmic one: its songs are asked for.
         t.key(KeyCode::Left);
         t.key(KeyCode::Enter);
@@ -2427,5 +2613,315 @@ mod tests {
         assert_eq!(shelf_left(ShelfPos { item: 2, left: 5 }, 10, 3), 2);
         assert_eq!(shelf_left(ShelfPos { item: 9, left: 9 }, 10, 3), 7);
         assert_eq!(shelf_left(ShelfPos { item: 3, left: 0 }, 0, 3), 0);
+    }
+
+    // ---- radio: live stations, episodes, shows, pins (RADIO track) ----
+
+    fn episode(id: &str, minutes: u64) -> Item {
+        Item::Show(Show {
+            id: id.into(),
+            name: format!("Episode {id}"),
+            subtitle: "The Test Show".into(),
+            episode: true,
+            artwork: None,
+            duration_ms: Some(minutes * 60_000),
+        })
+    }
+
+    /// The Radio page: a live station, a shelf of episodes (with an album among them), a show.
+    fn radio_page() -> Page {
+        let show = Show { id: "9100000010".into(), name: "The Test Show".into(), subtitle: "Tess T. Host".into(), ..Show::default() };
+        Page {
+            title: "Radio".into(),
+            shelves: vec![
+                shelf("Live Radio", vec![Item::Station(station("ra.live", true))]),
+                shelf("Latest Episodes", vec![episode("ra.ep1", 60), episode("ra.ep2", 30), Item::Album(album("a9")), episode("ra.ep3", 45)]),
+                shelf("Shows", vec![Item::Show(show)]),
+            ],
+            ..Page::default()
+        }
+    }
+
+    fn radio(width: u16) -> T {
+        let mut t = T::new(View::Radio, width);
+        assert_eq!(t.take_asked(), [page(RADIO)]);
+        t.answer(RADIO, Ok(radio_page()));
+        t.sent();
+        t
+    }
+
+    /// The whole screen as text.
+    fn screen(a: &TestApp) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, a);
+        (0..30).map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect()
+    }
+
+    fn plays(sent: &[Command], id: &str) -> bool {
+        sent.contains(&Command::Play { catalog_id: id.into(), position: None })
+    }
+
+    #[test]
+    fn a_live_station_plays_as_a_broadcast_says_live_never_seeks_and_space_rejoins_it_live() {
+        let mut t = radio(120);
+        let autoplay: Rc<RefCell<Vec<crate::autoplay::Request>>> = Rc::default();
+        let log = autoplay.clone();
+        t.a.set_autoplay_source(move |r| log.borrow_mut().push(r));
+        t.to_block(0);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.queue_ids(), ["ra.live"], "the broadcast alone");
+        assert!(plays(&t.sent(), "ra.live"));
+        assert!(t.a.playing_live());
+        assert_eq!(t.a.status(), Some("Station ra.live: live"));
+        // The engine joins it: no duration, the clock runs from the join.
+        t.a.on_engine_event(Event::Loading { catalog_id: "ra.live".into() });
+        t.a.on_engine_event(Event::Playing { catalog_id: "ra.live".into(), position: 0.0, duration: 0.0, first_audio_ms: Some(900) });
+        t.a.on_engine_event(Event::Position { catalog_id: "ra.live".into(), position: 75.0, duration: 0.0 });
+        let s = screen(&t.a);
+        assert!(s.contains("LIVE"), "{s}");
+        assert!(s.contains("1:15"), "{s}");
+        assert!(autoplay.borrow().is_empty(), "a broadcast is no seed for Autoplay");
+        // No seeking either way: nothing goes to the engine, and the status line says why.
+        t.ch('9');
+        t.key(KeyCode::Right);
+        t.key(KeyCode::Left);
+        assert!(t.sent().iter().all(|c| !matches!(c, Command::Seek { .. })));
+        assert_eq!(t.a.status(), Some(LIVE_SEEK));
+        // Nothing follows a broadcast.
+        t.ch('n');
+        assert!(t.sent().iter().all(|c| !matches!(c, Command::Play { .. })));
+        // Space stops it (the engine lets the stream go) ...
+        t.ch(' ');
+        assert_eq!(t.sent(), [Command::Stop]);
+        assert_eq!(t.a.player.state, PlayState::Paused);
+        // ... and Space again joins it live, from no position.
+        t.ch(' ');
+        assert!(plays(&t.sent(), "ra.live"));
+        assert_eq!(t.a.player.state, PlayState::Loading);
+    }
+
+    #[test]
+    fn an_episode_plays_like_a_song_the_shelfs_episodes_after_it_and_seeks() {
+        let mut t = radio(120);
+        t.to_block(1);
+        t.key(KeyCode::Right);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.queue_ids(), ["ra.ep2", "ra.ep3"], "the episodes from it on (the album is not one)");
+        assert!(plays(&t.sent(), "ra.ep2"));
+        assert!(!t.a.playing_live());
+        let cur = t.a.queue().current().unwrap().clone();
+        assert_eq!((cur.name.as_str(), cur.artist.as_str(), cur.duration_ms), ("Episode ra.ep2", "The Test Show", 30 * 60_000));
+        t.a.on_engine_event(Event::Playing { catalog_id: "ra.ep2".into(), position: 0.0, duration: 1800.0, first_audio_ms: Some(700) });
+        let s = screen(&t.a);
+        assert!(s.contains("30:00") && !s.contains("LIVE"), "{s}");
+        // It seeks and pauses like a song.
+        t.ch('9');
+        t.key(KeyCode::Right);
+        assert!(t.sent().iter().any(|c| matches!(c, Command::Seek { position } if (*position - 5.0).abs() < 1.0)));
+        t.ch(' ');
+        assert_eq!(t.sent(), [Command::Pause]);
+        // `a` on an episode queues it like a song.
+        t.ch('3');
+        t.to_block(1);
+        let picked = match t.page().item() {
+            Some(Item::Show(e)) => e.id.clone(),
+            other => panic!("not an episode: {other:?}"),
+        };
+        t.ch('a');
+        assert_eq!(t.queue_ids().len(), 3);
+        assert_eq!(t.queue_ids().last(), Some(&picked));
+    }
+
+    #[test]
+    fn a_stopped_live_station_is_never_warmed_once_the_engine_is_gone() {
+        let mut t = radio(120);
+        t.a.enable_auto_warm();
+        t.sent();
+        t.to_block(0);
+        t.key(KeyCode::Enter);
+        t.a.on_engine_event(Event::Playing { catalog_id: "ra.live".into(), position: 0.0, duration: 0.0, first_audio_ms: Some(900) });
+        t.ch(' ');
+        assert!(t.sent().contains(&Command::Stop));
+        // The engine leaves while idle; long after, a key warms it with a library song, never
+        // with the broadcast (that would license and start it, muted, unasked).
+        t.a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        t.a.last_warm = Some(Instant::now() - crate::app::WARM_RETRY - Duration::from_secs(1));
+        t.ch('j');
+        let warms: Vec<String> = t.sent().into_iter().filter_map(|c| if let Command::Warm { catalog_id } = c { Some(catalog_id) } else { None }).collect();
+        assert!(!warms.is_empty(), "warmed with a song");
+        assert!(warms.iter().all(|id| !id.starts_with("ra.")), "{warms:?}");
+    }
+
+    #[test]
+    fn the_actions_menu_on_a_live_station_or_an_episode_offers_no_song_choices() {
+        use crate::actions::{Choice, Mode};
+        let song_only = [
+            Choice::Favourite,
+            Choice::Unfavourite,
+            Choice::SuggestLess,
+            Choice::AddToLibrary,
+            Choice::DeleteFromLibrary,
+            Choice::AddToPlaylist,
+            Choice::GoToArtist,
+            Choice::GoToAlbum,
+            Choice::CreateStation,
+            Choice::ViewCredits,
+            Choice::Pin,
+        ];
+        let mut t = radio(120);
+        let requests: Rc<RefCell<Vec<crate::actions::Request>>> = Rc::default();
+        let log = requests.clone();
+        let (_keep, outcomes) = std::sync::mpsc::channel();
+        t.a.set_actions(move |r| log.borrow_mut().push(r), outcomes);
+        // A live station plays: its Queue row is the station (its own link only).
+        t.to_block(0);
+        t.key(KeyCode::Enter);
+        t.ch('9');
+        let target = t.a.action_target().expect("the queue's row");
+        assert!(matches!(&target.item, Item::Station(s) if s.id == "ra.live" && s.live), "{target:?}");
+        t.ch('.');
+        let Mode::Menu(m) = &t.a.actions.mode else { panic!("a menu") };
+        assert_eq!(m.choices, [Choice::CopyLink]);
+        t.key(KeyCode::Esc);
+        // An episode in the queue plays next or last, nothing else.
+        t.ch('3');
+        t.to_block(1);
+        t.key(KeyCode::Enter);
+        t.ch('9');
+        let target = t.a.action_target().expect("the queue's row");
+        assert!(matches!(&target.item, Item::Show(e) if e.episode && e.id.starts_with("ra.ep")), "{target:?}");
+        t.ch('.');
+        let Mode::Menu(m) = &t.a.actions.mode else { panic!("a menu") };
+        assert_eq!(m.choices, [Choice::PlayNext, Choice::PlayLast]);
+        assert!(m.choices.iter().all(|c| !song_only.contains(c)));
+        t.key(KeyCode::Esc);
+        // Nothing about radio went to Apple Music as a song (no rating asked about either).
+        assert!(requests.borrow().is_empty(), "{:?}", requests.borrow());
+    }
+
+    #[test]
+    fn hide_explicit_songs_cleans_the_pages_on_screen_and_asks_a_station_again() {
+        let mut t = T::new(View::Home, 120);
+        t.take_asked();
+        let explicit = |id: &str| Song { explicit: true, ..song(id) };
+        let artist_page = Page {
+            title: "Made Up Artist".into(),
+            shelves: vec![shelf("Top Songs", vec![Item::Song(explicit("e1")), Item::Song(song("c1")), Item::Song(explicit("e2"))])],
+            ..Page::default()
+        };
+        t.a.open_page("artist:ar1");
+        t.answer("artist:ar1", Ok(artist_page));
+        t.take_asked();
+        // Turned on with the artist's page open (under Settings, say): its explicit songs go at
+        // once, so `P` plays only the clean one; the page is asked for again too.
+        t.a.settings.hide_explicit = true;
+        t.a.explicit_changed(true);
+        let items: Vec<String> = t.page().page.shelves[0].items.iter().map(|i| crate::actions::item_name(i).to_string()).collect();
+        assert_eq!(items, ["Song c1"]);
+        assert_eq!(t.take_asked(), [page("artist:ar1")]);
+        t.ch('P');
+        assert_eq!(t.queue_ids(), ["c1"]);
+        // A station whose batch is all explicit is asked again (not ended), up to the dry limit.
+        t.a.play_station(station("ra.rap", false));
+        assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())]);
+        t.stations("ra.rap", vec![explicit("e3"), explicit("e4")]);
+        assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())], "asked again at once");
+        assert!(t.a.pages.station.is_some());
+        t.stations("ra.rap", vec![explicit("e5"), song("c5")]);
+        assert_eq!(t.queue_ids(), ["c5"], "the clean song plays");
+        // Nothing but explicit songs, again and again: it gives up and says why.
+        t.a.play_station(station("ra.only", false));
+        t.take_asked();
+        for _ in 0..STATION_DRY_LIMIT {
+            t.stations("ra.only", vec![explicit("e6")]);
+        }
+        assert!(t.a.pages.station.is_none());
+        assert!(t.a.status().is_some_and(|s| s.contains("explicit")), "{:?}", t.a.status());
+    }
+
+    #[test]
+    fn a_radio_show_opens_its_page_and_its_episodes_play() {
+        let mut t = radio(120);
+        t.to_block(2);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.take_asked(), [page("show:9100000010")]);
+        assert_eq!(t.page().title(), "The Test Show", "named after the show until its page comes");
+        let show = Page {
+            title: "The Test Show".into(),
+            subtitle: "Hosted by Tess T. Host".into(),
+            notes: "A made-up show.".into(),
+            shelves: vec![shelf("Latest Episodes", vec![episode("ra.ep7", 60), episode("ra.ep6", 60)]), shelf("You Might Also Like", vec![Item::Show(Show { id: "9100000011".into(), name: "Another Show".into(), ..Show::default() })])],
+        };
+        t.answer("show:9100000010", Ok(show));
+        t.to_block(0);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.queue_ids(), ["ra.ep7", "ra.ep6"]);
+        assert!(plays(&t.sent(), "ra.ep7"));
+        // A similar show opens its own page, on top.
+        t.to_block(1);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.take_asked(), [page("show:9100000011")]);
+        t.key(KeyCode::Esc);
+        assert_eq!(t.page().key, "show:9100000010");
+    }
+
+    #[test]
+    fn pin_or_unpin_is_offered_by_whether_the_item_is_on_the_pins_shelf_and_sent_as_a_request() {
+        use crate::app::actions::{Choice, Mode, Outcome, Request};
+        let mut t = T::new(View::RecentlyAdded, 120);
+        assert_eq!(t.take_asked(), [page(RECENTLY_ADDED)]);
+        let lib = |id: &str, name: &str| Item::Album(Album { library_id: Some(id.into()), name: name.into(), ..Album::default() });
+        let pins = shelf(crate::browse_worker::PINS, vec![lib("l.pinned", "Pinned Album")]);
+        let recent = shelf("Recently Added", vec![lib("l.new", "New Album"), Item::Album(album("a5"))]);
+        t.answer(RECENTLY_ADDED, Ok(Page { title: "Recently Added".into(), shelves: vec![pins, recent], ..Page::default() }));
+        let asked: Rc<RefCell<Vec<Request>>> = Rc::default();
+        let log = asked.clone();
+        let (outcomes_tx, outcomes) = std::sync::mpsc::channel();
+        t.a.set_actions(move |r| log.borrow_mut().push(r), outcomes);
+        let choices = |t: &T| match &t.a.actions.mode {
+            Mode::Menu(m) => m.choices.clone(),
+            other => panic!("no menu: {other:?}"),
+        };
+        t.to_block(0);
+        t.ch('.');
+        assert!(choices(&t).contains(&Choice::Unpin) && !choices(&t).contains(&Choice::Pin));
+        t.key(KeyCode::Esc);
+        t.to_block(1);
+        t.ch('.');
+        let menu = choices(&t);
+        assert!(menu.contains(&Choice::Pin) && !menu.contains(&Choice::Unpin));
+        // Pin is a request to the actions worker (which the app never runs in a test).
+        for _ in 0..menu.iter().position(|c| *c == Choice::Pin).unwrap() {
+            t.key(KeyCode::Down);
+        }
+        t.key(KeyCode::Enter);
+        assert!(asked.borrow().iter().any(|r| *r == Request::Pin(lib("l.new", "New Album"))), "{:?}", asked.borrow());
+        // Done: the library's pages are read afresh (no library sync).
+        t.take_asked();
+        outcomes_tx.send(Outcome::PinsChanged).unwrap();
+        t.n.send(Update::ActionDone { message: "Pinned \"New Album\"".into(), library_changed: false });
+        t.a.poll_inbox();
+        assert_eq!(t.take_asked(), [BrowseRequest::Forget(LIBRARY.into()), page(RECENTLY_ADDED)]);
+        // A catalogue album (not in the library) cannot be pinned.
+        t.key(KeyCode::Esc);
+        t.to_block(1);
+        t.key(KeyCode::Right);
+        t.ch('.');
+        if let Mode::Menu(m) = &t.a.actions.mode {
+            assert!(!m.choices.contains(&Choice::Pin) && !m.choices.contains(&Choice::Unpin));
+        }
+    }
+
+    #[test]
+    fn live_and_episode_songs_carry_what_the_player_shows() {
+        let live = live_song(&Station { id: "ra.1".into(), name: "Test One".into(), subtitle: String::new(), live: true, artwork: None });
+        assert_eq!((live.catalog_id.as_deref(), live.artist.as_str(), live.duration_ms), (Some("ra.1"), "Live radio", 0));
+        let Item::Show(e) = episode("ra.e", 61) else { unreachable!() };
+        let s = episode_song(&e);
+        assert_eq!((s.album.as_str(), s.duration_ms), ("Radio episode", 61 * 60_000));
+        let huge = Show { duration_ms: Some(u64::MAX), ..e };
+        assert_eq!(episode_song(&huge).duration_ms, u32::MAX);
+        assert_eq!(crate::app::actions::song_key(&s), None, "no song rating for radio");
     }
 }

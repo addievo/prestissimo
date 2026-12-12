@@ -36,6 +36,11 @@ pub struct License {
     pub session: IMFContentDecryptionModuleSession,
 }
 
+// SAFETY: the session is a free-threaded Media Foundation object and every engine thread joins
+// the multithreaded apartment (`ensure_com`) before touching it: a live radio track's streamer
+// licenses the keys its stream moves on to and hands them to the track that keeps them.
+unsafe impl Send for License {}
+
 impl Drop for License {
     fn drop(&mut self) {
         // SAFETY: closing our own session.
@@ -54,11 +59,22 @@ impl Drm {
 
     /// Licenses one key: challenge from the module, license from Apple, key usable.
     pub fn license(&self, client: &Client, adam_id: &str, key_id: &[u8; 16], key_uri: &str) -> Result<License> {
+        let pssh = pssh_box(&PLAYREADY_SYSTEM_ID, &playready_object(key_id));
+        self.license_with(&pssh, |challenge| client.license(adam_id, key_uri, challenge).map_err(|e| check_token(e, Call::License)))
+    }
+
+    /// Licenses the key a PlayReady Object names (a radio stream carries its own, a PlayReady 4.3
+    /// header for an AES-CBC key): challenge from the module, license from `post` (which sends
+    /// the base64 challenge to Apple and answers with the license bytes), key usable.
+    pub fn license_for_object(&self, playready_object: &[u8], post: impl FnOnce(&str) -> Result<Vec<u8>>) -> Result<License> {
+        self.license_with(&pssh_box(&PLAYREADY_SYSTEM_ID, playready_object), post)
+    }
+
+    fn license_with(&self, pssh: &[u8], post: impl FnOnce(&str) -> Result<Vec<u8>>) -> Result<License> {
         let (tx, rx) = mpsc::channel();
         let session = playready::session(&self.cdm, tx).context("PlayReady session")?;
-        let pssh = pssh_box(&PLAYREADY_SYSTEM_ID, &playready_object(key_id));
         // SAFETY: a plain call; the init data lives across it.
-        unsafe { session.GenerateRequest(w!("cenc"), &pssh) }.context("GenerateRequest")?;
+        unsafe { session.GenerateRequest(w!("cenc"), pssh) }.context("GenerateRequest")?;
         let message = loop {
             match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(SessionEvent::Message("license-request", b)) => break b,
@@ -67,7 +83,7 @@ impl Drm {
             }
         };
         let challenge = soap_challenge(&message)?;
-        let lic = client.license(adam_id, key_uri, &challenge).map_err(|e| check_token(e, Call::License))?;
+        let lic = post(&challenge)?;
         // SAFETY: a plain call; the response lives across it.
         unsafe { session.Update(&lic) }.context("the module rejected Apple's license")?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -156,6 +172,58 @@ mod tests {
         let pssh = pssh_box(&PLAYREADY_SYSTEM_ID, &pro);
         assert_eq!(&pssh[4..8], b"pssh");
         assert_eq!(u32::from_be_bytes(pssh[0..4].try_into().unwrap()) as usize, pssh.len());
+    }
+
+    /// A PlayReady 4.3 header for one key of `algid` (as Apple's radio streams carry, AESCBC).
+    fn header_v43(kid: &[u8; 16], algid: &str) -> Vec<u8> {
+        let mut g = *kid;
+        g[0..4].reverse();
+        g[4..6].reverse();
+        g[6..8].reverse();
+        let xml = format!(
+            "<WRMHEADER xmlns=\"http://schemas.microsoft.com/DRM/2007/03/PlayReadyHeader\" version=\"4.3.0.0\">\
+             <DATA><PROTECTINFO><KIDS><KID ALGID=\"{algid}\" VALUE=\"{}\"></KID></KIDS></PROTECTINFO></DATA></WRMHEADER>",
+            B64.encode(g)
+        );
+        let rec: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut out = ((10 + rec.len()) as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(rec.len() as u16).to_le_bytes());
+        out.extend_from_slice(&rec);
+        out
+    }
+
+    /// Whether Windows' PlayReady, opened as the engine opens it (software security), builds a
+    /// license request for a PlayReady 4.3 header with an AES-CBC key, the kind Apple's live
+    /// radio and radio episodes carry. Local only: a made-up key id, a temporary store, nothing
+    /// sent anywhere, no sound (run by hand: it needs Windows' PlayReady).
+    #[test]
+    #[ignore]
+    fn the_system_module_asks_for_an_aes_cbc_key() {
+        prestissimo_media::win::ensure_com();
+        let store = std::env::temp_dir().join("prestissimo-cbc-check");
+        let cdm = playready::create(playready::RECOMMENDATION, false, "prestissimo-test", &store).expect("PlayReady module");
+        let drm = Drm { cdm };
+        let kid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
+        for algid in ["AESCTR", "AESCBC"] {
+            let seen = std::cell::RefCell::new(None::<String>);
+            let r = drm.license_for_object(&header_v43(&kid, algid), |challenge| {
+                *seen.borrow_mut() = Some(challenge.to_string());
+                bail!("not sent: a local check")
+            });
+            let challenge = seen.into_inner();
+            let soap = challenge.as_deref().and_then(|c| B64.decode(c).ok()).map(|b| String::from_utf8_lossy(&b).into_owned());
+            eprintln!(
+                "{algid}: challenge built: {} ({} bytes of SOAP, names AESCBC: {}); result: {}",
+                challenge.is_some(),
+                soap.as_ref().map_or(0, String::len),
+                soap.as_ref().is_some_and(|s| s.contains("AESCBC")),
+                r.err().map(|e| format!("{e:#}")).unwrap_or_default()
+            );
+            assert!(challenge.is_some(), "{algid}: Windows' PlayReady built no license request");
+        }
+        let _ = std::fs::remove_dir_all(&store);
     }
 
     #[test]

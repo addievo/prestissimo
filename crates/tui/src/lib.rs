@@ -32,6 +32,8 @@ pub use app::{App, View};
 pub use app::actions;
 /// Apple Music's pages, stations and the sidebar's keys (a child module of `app`).
 pub use app::pages;
+/// Settings, the keys overlay and Hide explicit songs (a child module of `app`).
+pub use app::settings;
 pub use catalog::{Catalog, FakeCatalog};
 pub use engine::{EngineLink, ProcessEngine, RecordingEngine};
 pub use inbox::{inbox, Inbox, Notifier, Update};
@@ -55,16 +57,31 @@ pub const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 enum Wake {
     Input(TermEvent),
+    /// A key that came inside a paste ([`input_wake`]): see [`App::handle_pasted_key`].
+    PastedKey(crossterm::event::KeyEvent),
     InputFailed(std::io::Error),
     Engine,
 }
 
-/// Runs the player on this terminal until the user quits, with the saved volume and sidebar from
-/// `%APPDATA%\prestissimo\state.json` (written back once they stop changing, and on quit). It
-/// starts on Home, as the web app does.
+/// A terminal event as the loop takes it. The Windows console delivers a paste as key events,
+/// all at once: a Tab with more input already waiting right behind it (`more_waiting`, asked only
+/// for a Tab) is part of a paste, not the user leaving the search box. A Tab typed alone has
+/// nothing behind it yet (not even its own key release).
+fn input_wake(ev: TermEvent, more_waiting: impl FnOnce() -> bool) -> Wake {
+    use crossterm::event::{KeyCode, KeyEventKind};
+    match ev {
+        TermEvent::Key(k) if k.code == KeyCode::Tab && k.kind != KeyEventKind::Release && more_waiting() => Wake::PastedKey(k),
+        ev => Wake::Input(ev),
+    }
+}
+
+/// Runs the player on this terminal until the user quits, with the saved volume, sidebar and
+/// settings from `%APPDATA%\prestissimo\state.json` (written back once they stop changing, and on
+/// quit). It starts where Settings' "Open on" says: Home, as the web app does, unless changed.
 pub fn run<C: Catalog, E: EngineLink>(catalog: C, engine: E) -> Result<()> {
     let path = state::state_path();
-    let app = App::new(catalog, engine, Saved { view: View::Home, ..state::load(&path) });
+    let saved = state::load(&path);
+    let app = App::new(catalog, engine, Saved { view: saved.start_view(), ..saved });
     run_app(app, &path)
 }
 
@@ -106,7 +123,8 @@ pub fn run_app_with<C: Catalog, E: EngineLink>(
         std::thread::Builder::new().name("input".into()).spawn(move || loop {
             match crossterm::event::read() {
                 Ok(ev) => {
-                    if tx.send(Wake::Input(ev)).is_err() {
+                    let wake = input_wake(ev, || crossterm::event::poll(Duration::ZERO).unwrap_or(false));
+                    if tx.send(wake).is_err() {
                         return;
                     }
                 }
@@ -229,6 +247,7 @@ where
         for wake in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             match wake {
                 Wake::Input(TermEvent::Key(key)) => app.handle_key(key),
+                Wake::PastedKey(key) => app.handle_pasted_key(key),
                 Wake::Input(TermEvent::Paste(text)) => app.handle_paste(&text),
                 Wake::Input(TermEvent::Resize(w, h)) => app.resize(w, h),
                 Wake::Input(_) | Wake::Engine => {}
@@ -286,6 +305,50 @@ mod tests {
         assert!(stats.wakes <= 3, "{stats:?}");
         // 400 ms of idling plus the work itself.
         assert!(took < Duration::from_millis(400 + 250), "the loop took {took:?}");
+    }
+
+    #[test]
+    fn a_pasted_tab_in_the_search_box_is_a_space_so_a_pasted_row_stays_text() {
+        use crossterm::event::KeyEventKind;
+        let tab = || TermEvent::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        // The input thread: a Tab with input waiting right behind it is pasted; alone it is typed.
+        assert!(matches!(input_wake(tab(), || true), Wake::PastedKey(k) if k.code == KeyCode::Tab));
+        assert!(matches!(input_wake(tab(), || false), Wake::Input(TermEvent::Key(k)) if k.code == KeyCode::Tab));
+        let letter = TermEvent::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(input_wake(letter, || panic!("only a Tab asks")), Wake::Input(_)));
+        let release = TermEvent::Key(KeyEvent::new_with_kind(KeyCode::Tab, KeyModifiers::NONE, KeyEventKind::Release));
+        assert!(matches!(input_wake(release, || panic!("a release is no Tab typed")), Wake::Input(_)));
+
+        // A spreadsheet row pasted into the box, as the Windows console delivers it: its Tab is
+        // a space, and the letters after it ('1', Space, 'r', 's', 'q') stay text.
+        let (mut app, mut term) = setup(100);
+        let (tx, rx) = mpsc::channel();
+        key(&tx, KeyCode::Char('/'));
+        for c in "song".chars() {
+            key(&tx, KeyCode::Char(c));
+        }
+        tx.send(Wake::PastedKey(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))).unwrap();
+        for c in "01 rsq".chars() {
+            key(&tx, KeyCode::Char(c));
+        }
+        drop(tx);
+        let view = app.view();
+        let (repeat, shuffle) = (app.queue().repeat(), app.queue().shuffle());
+        event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
+        assert_eq!(app.search_query(), "song 01 rsq");
+        assert!(app.search_focused(), "still in the box");
+        assert!(!app.should_quit(), "q stayed text");
+        assert_eq!(app.view(), view);
+        assert_eq!((app.queue().repeat(), app.queue().shuffle()), (repeat, shuffle), "r and s stayed text");
+        assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. } | Command::Pause | Command::Resume)), "Space stayed text");
+
+        // A Tab typed alone leaves the box for the results, as Esc does.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Wake::Input(tab())).unwrap();
+        drop(tx);
+        event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
+        assert!(!app.search_focused());
+        assert_eq!(app.search_query(), "song 01 rsq");
     }
 
     #[test]

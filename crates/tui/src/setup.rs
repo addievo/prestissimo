@@ -1686,6 +1686,12 @@ pub(crate) fn list_clients(out: &mut dyn Write, places: &Places, mcp: Option<&Pa
     Ok(())
 }
 
+/// Settings' AI assistants (SETTINGS track): each client's status, and connecting or disconnecting
+/// it from inside the player with the functions above. A child module, so it edits configs with
+/// this module's editors.
+#[path = "ai_clients.rs"]
+pub mod ai_clients;
+
 // ---------------------------------------------------------------------------------------------
 // prestissimo connect claude-web: claude.ai through the user's own relay Worker (docs/remote-mcp.md)
 // ---------------------------------------------------------------------------------------------

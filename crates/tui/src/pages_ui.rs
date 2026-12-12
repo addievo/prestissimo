@@ -19,6 +19,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
+/// What the now-playing bar says in place of the duration while a live broadcast plays.
+pub const LIVE: &str = "LIVE";
+
 /// What a card says: its name, and under it the artist, the curator or what it is.
 pub fn item_lines(item: &Item) -> (&str, &str) {
     match item {
@@ -272,7 +275,7 @@ pub(super) fn sidebar<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
             Entry::Heading(t) => {
                 put(buf, area.x + 1, y, t, inner.saturating_sub(1), Style::new().fg(DIM).add_modifier(Modifier::BOLD));
             }
-            Entry::View(_) | Entry::Playlist(_) => {
+            Entry::View(_) | Entry::Playlist(_) | Entry::Settings => {
                 if sb.focused && i == sb.cursor.selected {
                     buf.set_style(Rect::new(area.x, y, inner, 1), Style::new().bg(SELECTED_BG));
                 }

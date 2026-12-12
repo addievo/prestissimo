@@ -1608,6 +1608,7 @@ dependencies = [
  "prestissimo-protocol",
  "ratatui",
  "serde_json",
+ "ureq",
  "webview2-com",
  "windows",
 ]

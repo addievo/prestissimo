@@ -4,12 +4,17 @@
 //!   a worker thread ahead of time. This is what prefetching keeps warm.
 //! - [`Track::start`]: the protected source fed with still-encrypted AAC samples and a protected
 //!   Media Engine on it; the rest of the file streams in behind playback.
+//!
+//! Radio (crate::radio) goes the same way: an episode is a song whose segments are files of their
+//! own, and a live station's streamer reads its playlist again as it goes ([`live_streamer`]).
+//! Radio streams count their sample times from when they began: they are moved to start at 0:00.
 
 use crate::apple::Client;
 use crate::drm::{Drm, License};
 use crate::fatal::{check_token, Call};
 use crate::hls::{self, MediaPlaylist};
-use prestissimo_media::fmp4::{Output, SampleReader};
+use crate::radio::{self, Live};
+use prestissimo_media::fmp4::{Output, Sample, SampleReader};
 use prestissimo_media::win::{playready, protected_source};
 use anyhow::{anyhow, Context, Result};
 use std::sync::mpsc;
@@ -38,6 +43,11 @@ const RETRY_PAUSE_MAX: Duration = Duration::from_secs(30);
 const TRIES_BEFORE_STALL: usize = 4;
 /// Playback this close to the end of the audio in the source is at the gap.
 const GAP_MARGIN: f64 = 0.5;
+/// A radio episode (an hour or more) is not downloaded whole as a song is: its streamer stays at
+/// most this many seconds of audio ahead of playback ([`read_ahead_rest`]) ...
+const EPISODE_AHEAD: f64 = 120.0;
+/// ... and, once there, rests until about this much is left (at the pace of playback).
+const EPISODE_LOW: f64 = 60.0;
 
 /// A track's downloaded segment bytes (kept so a far seek can re-parse from its target) and the
 /// next segment whose samples go into the source. The streamer and seeks share it under one
@@ -52,6 +62,12 @@ struct Store {
     stalled: Option<String>,
     /// Set when the track is torn down: the streamer stops fetching.
     closed: bool,
+    /// A live track: seconds of audio in the source so far (its gap, see [`at_gap`]).
+    live_until: Option<f64>,
+    /// A live track: the licenses of the keys its stream moved on to (kept while it plays).
+    licenses: Vec<License>,
+    /// Bumped by a seek and by the engine running short of samples: wakes a resting streamer.
+    nudges: u64,
 }
 
 /// The [`Store`] of a track, and the signal that wakes a streamer pausing between tries when the
@@ -81,6 +97,29 @@ impl Download {
         self.lock().closed = true;
         self.closed.notify_all();
     }
+
+    /// Rests `d`, or less when the track is torn down or [`Download::nudge`]d meanwhile: false once
+    /// it is torn down.
+    fn rest(&self, d: Duration) -> bool {
+        let st = self.lock();
+        let seen = st.nudges;
+        let (st, _) = self.closed.wait_timeout_while(st, d, |s| !s.closed && s.nudges == seen).unwrap_or_else(|e| e.into_inner());
+        !st.closed
+    }
+
+    /// Wakes a resting streamer (a seek, or the engine waiting for samples).
+    fn nudge(&self) {
+        self.lock().nudges += 1;
+        self.closed.notify_all();
+    }
+}
+
+/// How long an episode's streamer rests before fetching more, with `queued` seconds of audio
+/// waiting in the source: not at all below [`EPISODE_AHEAD`]; else until playback, at its own pace,
+/// would bring it down to [`EPISODE_LOW`]. A seek or the engine running short wakes it sooner
+/// ([`Download::nudge`]), so a pause in playback costs nothing but a wake now and then.
+fn read_ahead_rest(queued: f64) -> Option<Duration> {
+    (queued.is_finite() && queued >= EPISODE_AHEAD).then(|| Duration::from_secs_f64(queued - EPISODE_LOW))
 }
 
 /// The pause after `failures` failed tries in a row: 0.5, 1 and 2 s, then 4, 8, 16 s and 30 s
@@ -173,6 +212,12 @@ pub struct Prepared {
     pub lookup_ms: u64,
     pub license_ms: u64,
     pub bytes_ms: u64,
+    /// A live radio station: how its stream goes on (see crate::radio). None for songs and
+    /// episodes.
+    pub live: Option<Live>,
+    /// Sample times are moved so the stream starts at 0:00 (radio streams count from when they
+    /// began).
+    pub rebase: bool,
 }
 
 // SAFETY: the only non-Send field is the license's PlayReady session, a free-threaded Media
@@ -225,7 +270,42 @@ pub fn prepare(client: &Client, drm: &Drm, catalog_id: &str, position: f64) -> R
         lookup_ms,
         license_ms,
         bytes_ms,
+        live: None,
+        rebase: false,
     })
+}
+
+/// A sample moved `base` (100 ns units) earlier.
+fn shifted(mut s: Sample, base: i64) -> Sample {
+    if base != 0 {
+        s.time -= base;
+        s.decode -= base;
+    }
+    s
+}
+
+/// Where each of segments `i..=last` lies in one range request for them (offset from the first
+/// one's start, length): a song's segments are byte ranges of one file.
+fn range_spans(pl: &MediaPlaylist, i: usize, last: usize) -> Vec<(usize, usize)> {
+    (i..=last).map(|j| ((pl.segments[j].offset - pl.segments[i].offset) as usize, pl.segments[j].len as usize)).collect()
+}
+
+/// Segments `i..=last` in one piece, and where each lies in it: one range request for a song's
+/// file, a request per file for a radio episode's.
+fn fetch_run(client: &Client, pl: &MediaPlaylist, i: usize, last: usize) -> Result<(Vec<u8>, Vec<(usize, usize)>)> {
+    if pl.urls.is_empty() {
+        let bytes = client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1)?;
+        return Ok((bytes, range_spans(pl, i, last)));
+    }
+    let (mut bytes, mut spans) = (Vec::new(), Vec::new());
+    for j in i..=last {
+        let s = &pl.segments[j];
+        let part = radio::Part { url: pl.urls[j].clone(), range: (s.len > 0).then_some((s.offset, s.len)) };
+        let b = radio::fetch_part(client, &part)?;
+        spans.push((bytes.len(), b.len()));
+        bytes.extend_from_slice(&b);
+    }
+    Ok((bytes, spans))
 }
 
 /// What a running track reports.
@@ -280,6 +360,10 @@ pub struct Track {
     playing: bool,
     /// The media engine said it waits for data, and has not played since.
     waiting: bool,
+    /// A live radio station: no seeking, no end, no duration.
+    live: bool,
+    /// How far sample times were moved (see [`shifted`]).
+    base: i64,
 }
 
 impl Track {
@@ -306,6 +390,20 @@ impl Track {
             .ok_or_else(|| anyhow!("no audio track in the init segment"))?;
         let media_type = protected_source::media_type(&track)
             .ok_or_else(|| anyhow!("unsupported codec {:?}", track.codec))??;
+        // A radio stream's first sample goes where its segment starts (live: at 0:00).
+        let live = p.live.is_some();
+        let position = if live { 0.0 } else { position };
+        let base = if p.rebase {
+            let first_time = outs.iter().find_map(|o| match o {
+                Output::Sample(id, s) if *id == track.id => Some(s.time),
+                _ => None,
+            });
+            let origin = if live { 0.0 } else { p.playlist.start_of(p.start_segment) };
+            first_time.map_or(0, |t| t - (origin * 10_000_000.0) as i64)
+        } else {
+            0
+        };
+        let mut first_until = None;
         let trust = Arc::new(protected_source::Trust::new(drm.cdm.clone()));
         let spec = protected_source::StreamSpec { media_type, protected: track.encryption.is_some() };
         let (source, feed) = protected_source::create(vec![spec], trust).context("protected source")?;
@@ -313,6 +411,8 @@ impl Track {
         for o in outs {
             if let Output::Sample(id, s) = o {
                 if id == track.id {
+                    let s = shifted(s, base);
+                    first_until = Some(s.time + s.duration);
                     feed.push(0, s);
                     first_n += 1;
                 }
@@ -366,12 +466,29 @@ impl Track {
                 next_push: p.start_segment + 1,
                 stalled: None,
                 closed: false,
+                live_until: first_until.filter(|_| live).map(|t| t as f64 / 10_000_000.0),
+                licenses: Vec::new(),
+                nudges: 0,
             }),
             closed: Condvar::new(),
         });
-        let streamer = {
+        let streamer = if let Some(live) = p.live {
+            let (client, feed, dl, wake) = (client.cloned(), feed.clone(), download.clone(), stream_wake.clone());
+            let track_id = track.id;
+            std::thread::spawn(move || -> Result<()> {
+                match client {
+                    Some(client) => live_streamer(&client, &feed, reader, track_id, base, first_until, &dl, live, wake),
+                    None => {
+                        feed.end(0);
+                        Ok(())
+                    }
+                }
+            })
+        } else {
             let (client, feed, pl, dl) = (client.cloned(), feed.clone(), p.playlist.clone(), download.clone());
             let (track_id, mut i) = (track.id, p.start_segment + 1);
+            // A radio episode (a file per segment): only so far ahead of playback.
+            let bounded = !pl.urls.is_empty();
             std::thread::spawn(move || -> Result<()> {
                 // No client (a warm-up seed): nothing more to fetch.
                 let Some(client) = client.filter(|_| i < pl.segments.len()) else {
@@ -381,6 +498,15 @@ impl Track {
                 while i < pl.segments.len() {
                     if !dl.is_open() {
                         return Ok(()); // the track is gone: nobody needs the rest
+                    }
+                    if bounded {
+                        if let Some(rest) = read_ahead_rest(feed.queued_duration(0) as f64 / 10_000_000.0) {
+                            trace!("episode read-ahead full: resting {:.0} s", rest.as_secs_f64());
+                            if !dl.rest(rest) {
+                                return Ok(());
+                            }
+                            continue;
+                        }
                     }
                     let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
                     trace!("fetch segments {i}..={last} begins");
@@ -404,25 +530,24 @@ impl Track {
                                 }
                             }
                         },
-                        || client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1),
+                        || fetch_run(&client, &pl, i, last),
                     );
-                    let Ok(bytes) = fetched else {
+                    let Ok((bytes, spans)) = fetched else {
                         return Ok(()); // torn down while trying: nobody needs the rest
                     };
                     let outs = reader.push(&bytes); // the streamer's reader keeps its sequential state
                     let mut st = dl.lock();
                     st.stalled = None;
-                    for j in i..=last {
-                        let from = (pl.segments[j].offset - pl.segments[i].offset) as usize;
-                        let to = (from + pl.segments[j].len as usize).min(bytes.len());
-                        st.segs[j] = Some(Arc::new(bytes[from.min(to)..to].to_vec()));
+                    for (k, (from, len)) in spans.into_iter().enumerate() {
+                        let to = (from + len).min(bytes.len());
+                        st.segs[i + k] = Some(Arc::new(bytes[from.min(to)..to].to_vec()));
                     }
                     let mut n = 0;
                     if st.next_push == i {
                         for o in outs {
                             if let Output::Sample(id, s) = o {
                                 if id == track_id {
-                                    feed.push(0, s);
+                                    feed.push(0, shifted(s, base));
                                     n += 1;
                                 }
                             }
@@ -442,7 +567,7 @@ impl Track {
 
         Ok(Track {
             catalog_id: p.catalog_id,
-            duration: p.playlist.duration(),
+            duration: if live { 0.0 } else { p.playlist.duration() },
             engine,
             events,
             _license: p.license,
@@ -454,6 +579,8 @@ impl Track {
             started_audio: false,
             playing: autoplay,
             waiting: false,
+            live,
+            base,
         })
     }
 
@@ -475,6 +602,8 @@ impl Track {
                 out.push(TrackEvent::Ended);
             } else if e == MF_MEDIA_ENGINE_EVENT_WAITING {
                 self.waiting = true;
+                // An episode's streamer resting on a full read-ahead fetches on at once.
+                self.download.nudge();
                 out.push(TrackEvent::Waiting);
             } else if e == MF_MEDIA_ENGINE_EVENT_ERROR {
                 self.playing = false;
@@ -491,10 +620,11 @@ impl Track {
         // then: what is downloaded plays to its end first, in case the download recovers).
         let stalled = {
             let st = self.download.lock();
-            st.stalled.clone().map(|m| (m, st.next_push))
+            st.stalled.clone().map(|m| (m, st.next_push, st.live_until))
         };
-        if let Some((m, next_push)) = stalled {
-            if at_gap(self.position(), self.playlist.start_of(next_push), self.waiting) {
+        if let Some((m, next_push, live_until)) = stalled {
+            let audio_until = if self.live { live_until.unwrap_or(0.0) } else { self.playlist.start_of(next_push) };
+            if at_gap(self.position(), audio_until, self.waiting) {
                 self.download.lock().stalled = None;
                 self.playing = false;
                 out.push(TrackEvent::Error(m));
@@ -535,12 +665,18 @@ impl Track {
     /// is downloaded re-fills the source from that segment, so the decoder starts right at the
     /// target instead of decoding and discarding everything in between.
     pub fn seek(&self, position: f64) -> Result<()> {
+        if self.live {
+            return Ok(()); // a live broadcast plays on where it is
+        }
         let target = position.clamp(0.0, self.duration.max(0.0));
         if (target - self.position()).abs() > SEEK_REFILL_OVER {
             self.refill_from(target);
         }
         // SAFETY: plain call on our engine.
-        Ok(unsafe { self.engine.SetCurrentTime(target) }?)
+        unsafe { self.engine.SetCurrentTime(target) }?;
+        // The source's queue changed: an episode's resting streamer looks again.
+        self.download.nudge();
+        Ok(())
     }
 
     /// Replaces the source's queue with the samples from `target` on (from stored segment bytes,
@@ -563,6 +699,7 @@ impl Track {
                 if let Output::Sample(id, s) = o {
                     // Audio samples are all independently decodable: drop the ones that end
                     // before the target.
+                    let s = shifted(s, self.base);
                     if id == self.track_id && s.time + s.duration > cutoff {
                         self._feed.push(0, s);
                         n += 1;
@@ -596,10 +733,149 @@ impl Drop for Track {
     }
 }
 
+/// A live radio track's streamer: reads its stream's playlist again as it goes (see crate::radio)
+/// and feeds the samples of every segment after the last one played, licensing a key the stream
+/// moves on to and reading an init segment it moves on to first, until the track is torn down or
+/// the broadcast ends. A download that keeps failing is noted as a stall, as for songs: what is
+/// buffered plays out first, and the track stops at the gap only if it does not come back.
+///
+/// Its sample times are moved by `base` to start at 0:00. After a discontinuity (a segment marked
+/// `EXT-X-DISCONTINUITY`, a new init segment, or sample times that jump) the stream's own times
+/// start afresh, so `base` is worked out again there ([`radio::rebase`]): the feed's timeline goes
+/// on from the end of the last sample fed (`fed_until`, the first segment's end at the start).
+#[allow(clippy::too_many_arguments)]
+fn live_streamer(
+    client: &Client,
+    feed: &protected_source::Feed,
+    mut reader: SampleReader,
+    track_id: u32,
+    mut base: i64,
+    mut fed_until: Option<i64>,
+    dl: &Download,
+    mut live: Live,
+    wake: Option<Waker>,
+) -> Result<()> {
+    prestissimo_media::win::ensure_com();
+    let stall = |e: &anyhow::Error| {
+        let first = {
+            let mut st = dl.lock();
+            let first = st.stalled.is_none();
+            st.stalled = Some(format!("the live stream stopped coming: {e:#}"));
+            first
+        };
+        if first {
+            eprintln!("the live stream keeps failing (trying on): {e:#}");
+            if let Some(w) = &wake {
+                w();
+            }
+        }
+    };
+    loop {
+        if !dl.is_open() {
+            return Ok(());
+        }
+        let Ok(text) = fetch_until(retry_pause, TRIES_BEFORE_STALL, |d| dl.pause(d), &stall, || client.get_text(&live.media_url)) else {
+            return Ok(()); // torn down
+        };
+        let pl = match radio::parse_stream(&text, &live.media_url) {
+            Ok(pl) => pl,
+            Err(e) => {
+                stall(&e);
+                if !dl.pause(radio::live_refresh(0.0, false)) {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
+        let (first, behind) = radio::live_new(&pl, live.next_seq);
+        if behind {
+            eprintln!("the live stream moved on past segment {}: going on from {}", live.next_seq, pl.media_sequence);
+        }
+        let news = first < pl.segments.len();
+        for seg in &pl.segments[first..] {
+            if !dl.is_open() {
+                return Ok(());
+            }
+            if let Some(key) = seg.key.map(|k| &pl.keys[k]) {
+                if !live.keys.contains(&key.uri) {
+                    match (live.relicense)(key) {
+                        Ok(lic) => {
+                            dl.lock().licenses.push(lic);
+                            live.keys.push(key.uri.clone());
+                        }
+                        Err(e) => {
+                            // What is buffered plays out; the track stops at the gap (Track::poll).
+                            dl.lock().stalled = Some(format!("licensing the stream's next key failed: {e:#}"));
+                            if let Some(w) = &wake {
+                                w();
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let init = &pl.inits[seg.init];
+            let mut new_timeline = seg.discontinuity;
+            if *init != live.init {
+                let Ok(bytes) = fetch_until(retry_pause, TRIES_BEFORE_STALL, |d| dl.pause(d), &stall, || radio::fetch_part(client, init)) else {
+                    return Ok(());
+                };
+                let _ = reader.push(&bytes);
+                live.init = init.clone();
+                new_timeline = true;
+            }
+            let Ok(bytes) = fetch_until(retry_pause, TRIES_BEFORE_STALL, |d| dl.pause(d), &stall, || radio::fetch_part(client, &seg.part)) else {
+                return Ok(());
+            };
+            let mut until = None;
+            let mut first = true;
+            for o in reader.push(&bytes) {
+                if let Output::Sample(id, s) = o {
+                    if id == track_id {
+                        if std::mem::take(&mut first) {
+                            let was = base;
+                            base = radio::rebase(base, s.time, fed_until, new_timeline);
+                            if base != was {
+                                eprintln!("the live stream's times started afresh at segment {}: going on from {:.1} s", seg.seq, fed_until.unwrap_or(0) as f64 / 1e7);
+                            }
+                        }
+                        let s = shifted(s, base);
+                        until = Some(s.time + s.duration);
+                        feed.push(0, s);
+                    }
+                }
+            }
+            if until.is_some() {
+                fed_until = until;
+            }
+            live.next_seq = seg.seq + 1;
+            let mut st = dl.lock();
+            st.stalled = None;
+            if let Some(u) = until {
+                st.live_until = Some(u as f64 / 10_000_000.0);
+            }
+            drop(st);
+            trace!("live segment {} fed ({} KB)", seg.seq, bytes.len() / 1024);
+        }
+        if pl.ended {
+            feed.end(0);
+            return Ok(());
+        }
+        if !dl.pause(radio::live_refresh(pl.target_duration, news)) {
+            return Ok(());
+        }
+    }
+}
+
 /// The `play` command: prepare, start, and run until the end or `limit`.
-pub fn play_once(client: &Client, drm: &Drm, catalog_id: &str, volume: f64, limit: Option<Duration>) -> Result<()> {
+pub fn play_once(client: &Client, drm: &Arc<Drm>, catalog_id: &str, volume: f64, limit: Option<Duration>) -> Result<()> {
     let t0 = Instant::now();
-    let p = prepare(client, drm, catalog_id, 0.0)?;
+    // A live station or an episode (`ra.` ids) through the radio path.
+    let p = if crate::apple::radio::is_radio_id(catalog_id) {
+        radio::prepare(client, drm, catalog_id, 0.0)?
+    } else {
+        prepare(client, drm, catalog_id, 0.0)?
+    };
     eprintln!("  prepared: lookup {} ms, license {} ms, first bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
     let mut track = Track::start(Some(client), drm, p, volume, 0.0, true, None)?;
     eprintln!("  pipeline built at {} ms", t0.elapsed().as_millis());
@@ -676,7 +952,7 @@ const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Keeps a prepared track's encrypted bytes as the warm-up seed (once a week at most), on a
 /// thread of its own.
 pub fn save_seed(p: &Prepared) {
-    if p.start_segment != 0 {
+    if p.start_segment != 0 || p.rebase {
         return;
     }
     let dir = seed_dir();
@@ -709,6 +985,7 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
         key_id: [0; 16],
         init: crate::hls::Segment { duration: 0.0, offset: 0, len: init.len() as u64 },
         segments: vec![crate::hls::Segment { duration: 10.0, offset: init.len() as u64, len: first.len() as u64 }],
+        urls: Vec::new(),
     };
     let (tx, _events) = mpsc::channel();
     let session = playready::session(&drm.cdm, tx).ok()?; // no request: no license, by design
@@ -723,19 +1000,24 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
         lookup_ms: 0,
         license_ms: 0,
         bytes_ms: 0,
+        live: None,
+        rebase: false,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{at_gap, fetch_until, is_no_license, plain_error, retry_pause, Download, Store, RETRY_PAUSE_MAX, TRIES_BEFORE_STALL};
+    use super::{
+        at_gap, fetch_until, is_no_license, plain_error, range_spans, read_ahead_rest, retry_pause, shifted, Download, Store, EPISODE_AHEAD, EPISODE_LOW,
+        RETRY_PAUSE_MAX, TRIES_BEFORE_STALL,
+    };
     use std::cell::Cell;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     fn download() -> Arc<Download> {
         Arc::new(Download {
-            store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false }),
+            store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false, live_until: None, licenses: Vec::new(), nudges: 0 }),
             closed: Condvar::new(),
         })
     }
@@ -780,6 +1062,46 @@ mod tests {
     }
 
     #[test]
+    fn an_episode_downloads_only_so_far_ahead_of_playback() {
+        // Under the bound: fetch on. At it: rest until playback would bring it down to the low mark.
+        assert_eq!(read_ahead_rest(0.0), None);
+        assert_eq!(read_ahead_rest(EPISODE_AHEAD - 0.1), None);
+        assert_eq!(read_ahead_rest(EPISODE_AHEAD), Some(Duration::from_secs_f64(EPISODE_AHEAD - EPISODE_LOW)));
+        assert_eq!(read_ahead_rest(600.0), Some(Duration::from_secs_f64(600.0 - EPISODE_LOW)));
+        assert_eq!(read_ahead_rest(f64::NAN), None, "a queue that cannot be measured never stops the download");
+        // A 4-hour episode at 256 kbps is about 460 MB; the bound keeps what waits in the source
+        // to about 4 MB (two minutes).
+        let ahead_bytes = (EPISODE_AHEAD * 256_000.0 / 8.0) as u64;
+        assert!(ahead_bytes < 5_000_000, "{ahead_bytes}");
+
+        // A resting streamer wakes at once for a seek (or the engine running short) ...
+        let dl = download();
+        let rester = {
+            let dl = dl.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let open = dl.rest(Duration::from_secs(3600));
+                (open, t.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        dl.nudge();
+        let (open, took) = rester.join().unwrap();
+        assert!(open, "still open");
+        assert!(took < Duration::from_secs(5), "woken after {took:?}");
+        // ... and for the track torn down, which it reports.
+        let rester = {
+            let dl = dl.clone();
+            std::thread::spawn(move || dl.rest(Duration::from_secs(3600)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        dl.close();
+        assert!(!rester.join().unwrap(), "torn down");
+        // A rest nobody wakes ends with its time, the track still open.
+        assert!(download().rest(Duration::from_millis(5)));
+    }
+
+    #[test]
     fn a_track_torn_down_stops_its_download_at_once() {
         // Told while pausing an hour between tries: the pause ends within moments.
         let dl = download();
@@ -815,6 +1137,28 @@ mod tests {
         assert!(at_gap(59.6, 60.0, false), "at the gap");
         assert!(at_gap(61.0, 60.0, false), "a seek past the audio there is");
         assert!(at_gap(12.0, 60.0, true), "the media engine waits for data");
+    }
+
+    #[test]
+    fn a_songs_segments_are_cut_from_one_range_and_radio_samples_start_at_zero() {
+        use crate::hls::{MediaPlaylist, Segment};
+        let seg = |offset, len| Segment { duration: 10.0, offset, len };
+        let pl = MediaPlaylist {
+            file: "f".into(),
+            key_uri: String::new(),
+            key_id: [0; 16],
+            init: seg(0, 100),
+            segments: vec![seg(100, 50), seg(150, 70), seg(220, 30)],
+            urls: Vec::new(),
+        };
+        assert_eq!(range_spans(&pl, 1, 2), [(0, 70), (70, 30)]);
+        assert_eq!(range_spans(&pl, 0, 2), [(0, 50), (50, 70), (120, 30)]);
+        // A live stream's sample at 48.5 million seconds plays at 0:00.
+        let base = 485_000_000_000_000i64;
+        let s = prestissimo_media::fmp4::Sample { data: vec![1], time: base + 230_000, duration: 230_000, decode: base + 230_000, key: true, encryption: None };
+        let moved = shifted(s.clone(), base);
+        assert_eq!((moved.time, moved.decode, moved.duration), (230_000, 230_000, 230_000));
+        assert_eq!(shifted(s.clone(), 0), s, "songs are not moved");
     }
 
     #[test]

@@ -7,9 +7,15 @@
 //! needed the sign-in hears the outcome. When the user closes the window without signing in,
 //! background jobs (library sync, a catalogue search, an AI client's search) stay quiet for
 //! [`QUIET_AFTER_DECLINE`]; the user's own next play opens it again at once.
+//!
+//! Every background worker keeps an Apple Music client made from the saved sign-in. When that
+//! sign-in changes (Settings' Sign out, a new sign-in), [`sign_in_changed`] counts it, and each
+//! worker's [`Kept`] client made before it is dropped the next time the worker needs one: the next
+//! request reads the token afresh (or finds there is none).
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -46,6 +52,64 @@ pub const EXIT_ALREADY_OPEN: i32 = 3;
 pub const EXIT_QUIET: i32 = 4;
 
 const MUTEX: &str = "prestissimo-signin";
+
+// ---- the sign-in generation ----
+
+/// How many times the saved sign-in changed while this program runs (see [`sign_in_changed`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The saved sign-in changed (signed out, or signed in again): every [`Kept`] client made before
+/// now is dropped the next time it is taken, so no worker goes on with the old token.
+pub fn sign_in_changed() {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// How many times the saved sign-in changed while this program runs.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+/// A worker's Apple Music client (or anything else made from the saved sign-in), kept between
+/// requests while the sign-in stays the same.
+pub struct Kept<T> {
+    held: Option<(T, u64)>,
+    /// Where sign-in changes are counted ([`GENERATION`]; tests count their own).
+    source: &'static AtomicU64,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Kept { held: None, source: &GENERATION }
+    }
+}
+
+impl<T> Kept<T> {
+    /// A holder that counts sign-in changes on `source` instead of the program's own.
+    pub fn counting(source: &'static AtomicU64) -> Self {
+        Kept { held: None, source }
+    }
+
+    /// The kept value, unless the sign-in changed since it was made (it is dropped then); else
+    /// one `make` makes now. Either way with the stamp to [`Kept::keep`] it under. The stamp is
+    /// read before `make` runs, so a sign-out while it runs makes the new value stale too.
+    pub fn take_or<E>(&mut self, make: impl FnOnce() -> Result<T, E>) -> Result<(T, u64), E> {
+        let now = self.source.load(Ordering::SeqCst);
+        match self.held.take() {
+            Some((value, made)) if made == now => Ok((value, made)),
+            _ => make().map(|value| (value, now)),
+        }
+    }
+
+    /// Keeps `value`, made under `stamp` (from [`Kept::take_or`]), for the next request.
+    pub fn keep(&mut self, value: T, stamp: u64) {
+        self.held = Some((value, stamp));
+    }
+
+    /// Whether a value is kept (stale or not).
+    pub fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+}
 
 /// What an exit code of `prestissimo signin` means (`None`: it was killed). `ALREADY_OPEN` is
 /// resolved by the caller, which waits for that window first.
@@ -105,7 +169,12 @@ pub fn request(trigger: Trigger, done: impl FnOnce(Finished) + Send + 'static) {
                 finished_from_exit(code)
             })
         })();
-        done(outcome.unwrap_or_else(Finished::Failed));
+        let outcome = outcome.unwrap_or_else(Finished::Failed);
+        if outcome == Finished::SignedIn {
+            // A new token is saved: the workers' clients made from the old one go.
+            sign_in_changed();
+        }
+        done(outcome);
     });
 }
 
@@ -205,6 +274,45 @@ fn wait_for_window_to_close() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_client_is_made_afresh_once_the_sign_in_changed() {
+        static CHANGES: AtomicU64 = AtomicU64::new(0);
+        let mut kept: Kept<String> = Kept::counting(&CHANGES);
+        let made = std::cell::Cell::new(0);
+        let make = || -> Result<String, String> {
+            made.set(made.get() + 1);
+            Ok(format!("client {}", made.get()))
+        };
+        // Made on the first request, kept for the next ones.
+        let (c, stamp) = kept.take_or(make).unwrap();
+        assert_eq!(c, "client 1");
+        kept.keep(c, stamp);
+        let (c, stamp) = kept.take_or(make).unwrap();
+        assert_eq!((c.as_str(), made.get()), ("client 1", 1), "the same client, not made again");
+        kept.keep(c, stamp);
+        // Signed out (or in again): the next request makes a new one.
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+        let (c, stamp) = kept.take_or(make).unwrap();
+        assert_eq!(c, "client 2");
+        kept.keep(c, stamp);
+        // A change while one was being made leaves that one stale too.
+        let (c, stamp) = {
+            let mut k: Kept<String> = Kept::counting(&CHANGES);
+            let r = k.take_or(|| -> Result<String, String> {
+                CHANGES.fetch_add(1, Ordering::SeqCst);
+                Ok("made during a sign-out".into())
+            });
+            r.unwrap()
+        };
+        kept.keep(c, stamp);
+        let (c, _) = kept.take_or(make).unwrap();
+        assert_eq!(c, "client 3");
+        // A failure to make one keeps nothing.
+        let mut empty: Kept<String> = Kept::counting(&CHANGES);
+        assert!(empty.take_or(|| Err::<String, _>("no token")).is_err());
+        assert!(!empty.holds());
+    }
 
     #[test]
     fn exit_codes_say_how_the_window_ended() {

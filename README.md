@@ -35,9 +35,10 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 ## How it works
 
 - `prestissimo` (crates/tui): the terminal UI (ratatui). It reads a local SQLite copy of your library
-  (crates/library), so browsing and search never wait on the network. Search also shows an
-  "Apple Music" section with catalogue results, fetched in the background once you pause typing,
-  so anything on Apple Music is one Enter away.
+  (crates/library), so browsing and search never wait on the network. Search also shows Apple
+  Music's Top Results and its artists, albums, songs, playlists, stations and radio shows, one
+  request fetched in the background once you pause typing, so anything on Apple Music is one
+  Enter away.
 - `prestissimo-engine` (crates/engine): the playback process. It asks Apple for the AES-CTR stream of a
   song, wraps its key id in a PlayReady header, lets Windows' PlayReady module build the license
   challenge and posts it to Apple's license server, then feeds the still-encrypted samples to a
@@ -81,18 +82,29 @@ engine binary the first time it plays protected audio.
 
 ## Keys
 
-Prestissimo starts on Home. `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
+Prestissimo starts on Home (Settings can change that). `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
 Artists, `8` Playlists, `9` Queue (`Alt+1` to `Alt+9` also while typing a search), `/` search,
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
 next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
-`s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `q` quit. In an opened album or
-playlist, `P` plays all of it in order and `S` shuffles all of it.
+`s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
+quit (`Alt+,` and `Alt+?` also while typing a search). In an opened album or playlist, `P` plays
+all of it in order and `S` shuffles all of it.
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
 Radio, Search, your Library (Recently Added, Artists, Albums, Songs, Made for You), your
-playlists and the Queue. `Tab` moves between it and the list (in the search box `Tab` types a
-space, so leave the box with `Esc` first), `Up` / `Down` and `Enter` work in it, and `b` hides or
-shows it (remembered).
+playlists and the Queue. `Tab` moves between it and the list (in the search box `Tab` leaves the
+box for the results, as `Esc` does; a Tab inside pasted text stays a space), `Up` / `Down` and
+`Enter` work in it, and `b` hides or shows it (remembered).
+
+Search lists, under a header each: Top Results (Apple Music's best matches of any kind), then
+your library's Songs, Albums, Artists and Playlists (as you type, case and accents aside), then
+Apple Music's Artists, Albums, Songs, Playlists, Stations and Radio Shows. `Enter` plays a song
+(the rest of its section follows), opens an album in place (`Esc` back), opens an artist (a
+library artist shows what your library holds of them), a playlist or a radio show, and plays a
+station; `.` works on every row. With the box empty it lists Apple Music's browse categories
+(Charts among them) and the genres: `Enter` opens one (a genre shows its charts and its editorial
+page); should they fail to load, `r` tries again. On an artist's page `P` plays their top songs
+in order, `S` shuffles them and `F` adds the artist to your Favourites (again: removes them).
 
 Home, New, Radio, Charts (from New), artist and album pages are rows of shelves: `Up` / `Down`
 move between shelves, `Left` / `Right` along one, `PageUp` / `PageDown` a screen at a time.
@@ -102,18 +114,36 @@ opens as a page there too (its songs from your library), so `Esc` returns to the
 sidebar opens your playlists in the Playlists view. An album page lists its tracks on top (`P` and
 `S` work there), then more by the artist and what else Apple suggests. A page that could not load
 says why; `r` tries again. A station starts when its first songs arrive (what plays meanwhile
-plays on), then keeps playing its songs until you play something else (Autoplay waits meanwhile);
-live radio stations cannot be played yet.
+plays on), then keeps playing its songs until you play something else (Autoplay waits meanwhile).
+A live station (Apple Music 1 and the others) plays live: the now-playing bar says LIVE, `Left` /
+`Right` do not seek, and `Space` stops it; `Space` again joins it live. A radio show opens its page
+of episodes; an episode plays like a song (it seeks, the episodes after it follow). Broadcasters'
+own stations (TuneIn) cannot be played. Recently Added starts with your library's pins.
 
 `.` opens the actions menu, as the web app's "more" button does, for whatever is under the cursor
 (a song, album, playlist, artist or station) or, with nothing selected, for the playing song: Play
 Next, Play Last, Favourite, Suggest Less, Add to Library or Delete from Library (asked first: `y`
-deletes), Add to Playlist (or a new one), Go to Artist, Go to Album, Create Station, View Credits
-and Copy Link. A heart marks your Favourite songs. `m` mutes and unmutes.
+deletes), Add to Playlist (or a new one), Go to Artist, Go to Album, Create Station, View Credits,
+Copy Link, and Pin or Unpin for what is in your library. A library artist found by name goes to
+what your library holds of them; a browse category or a radio show opens; an episode plays next
+or last; a live station has its link. A heart marks your Favourite songs. `m` mutes and unmutes.
 
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the
 queue.
+
+Settings (`,`, or the sidebar's last row) is one page of sections: `Up` / `Down` pick an item,
+`Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
+Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
+out). Playback: Autoplay, the warm-up at start, lyrics open at start, Hide explicit songs (left
+out of search, pages, Autoplay and stations), and the sound output (Windows' own per-app output
+setting, and its sound settings). Library: when it last synced, how many songs, Sync now, and
+Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
+connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`
+copies the command). Interface: the sidebar, and the screen Prestissimo opens on (Home, Search,
+Songs or the last screen). About and help: the version, Check for updates (asked of GitHub when
+you pick it or reach the section), Copy the update command, every key, and the README. Your
+choices are saved.
 
 The keyboard's media keys, headset buttons and the Windows media overlay work too, also while a
 game has focus.

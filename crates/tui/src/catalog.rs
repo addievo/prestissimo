@@ -3,7 +3,7 @@
 //! tests and the demo library (`PRESTISSIMO_DEMO=1`).
 
 use crate::rng::Rng;
-use prestissimo_apple::{Album, Playlist, Song};
+use prestissimo_apple::{Album, Artist, Playlist, Song};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +20,16 @@ pub trait Catalog {
     /// the same catalogue id, or the same name and album artist folded as search folds them. The
     /// whole library counts, not only the albums a search shows.
     fn owned_albums(&self, albums: &[Album]) -> Result<Vec<bool>>;
+    /// Library artists whose name matches every word of `query` (case and accent insensitive),
+    /// at most `limit`, best first. They carry their name only. None by default.
+    fn search_artists(&self, _query: &str, _limit: usize) -> Result<Vec<Artist>> {
+        Ok(Vec::new())
+    }
+    /// Library playlists whose name matches every word of `query`, at most `limit`, best first.
+    /// None by default.
+    fn search_playlists(&self, _query: &str, _limit: usize) -> Result<Vec<Playlist>> {
+        Ok(Vec::new())
+    }
     /// A page of all library songs, sorted by name.
     fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>>;
     fn song_count(&self) -> Result<usize>;
@@ -29,6 +39,11 @@ pub trait Catalog {
     fn album_songs(&self, album: &Album) -> Result<Vec<Song>>;
     fn playlists(&self) -> Result<Vec<Playlist>>;
     fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>>;
+    /// When the library last synced with Apple Music ("YYYY-MM-DDTHH:MM:SSZ", UTC), for Settings;
+    /// None when it never did or cannot tell (an in-memory catalogue).
+    fn last_synced(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: Catalog + ?Sized> Catalog for Box<T> {
@@ -40,6 +55,12 @@ impl<T: Catalog + ?Sized> Catalog for Box<T> {
     }
     fn owned_albums(&self, albums: &[Album]) -> Result<Vec<bool>> {
         (**self).owned_albums(albums)
+    }
+    fn search_artists(&self, query: &str, limit: usize) -> Result<Vec<Artist>> {
+        (**self).search_artists(query, limit)
+    }
+    fn search_playlists(&self, query: &str, limit: usize) -> Result<Vec<Playlist>> {
+        (**self).search_playlists(query, limit)
     }
     fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
         (**self).songs(offset, limit)
@@ -58,6 +79,9 @@ impl<T: Catalog + ?Sized> Catalog for Box<T> {
     }
     fn playlist_songs(&self, playlist: &Playlist) -> Result<Vec<Song>> {
         (**self).playlist_songs(playlist)
+    }
+    fn last_synced(&self) -> Option<String> {
+        (**self).last_synced()
     }
 }
 
@@ -79,6 +103,9 @@ pub struct FakeCatalog {
     /// The albums' catalogue ids and folded (name, artist): what `owned_albums` looks up.
     album_ids: HashSet<String>,
     album_keys: HashSet<(String, String)>,
+    /// The names the songs go under (album artist, else artist), one per folded name, with
+    /// that folded name: what `search_artists` reads.
+    artist_names: Vec<(String, String)>,
     playlists: Vec<Playlist>,
     playlist_tracks: Vec<Vec<usize>>,
 }
@@ -151,6 +178,16 @@ impl FakeCatalog {
         let album_text = sorted_albums.iter().map(|a| (lower(&a.name), lower(&a.artist))).collect();
         let album_ids = sorted_albums.iter().filter_map(|a| a.catalog_id.clone()).collect();
         let album_keys = sorted_albums.iter().map(album_key).collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        let artist_names = songs
+            .iter()
+            .map(|s| s.album_artist.as_deref().filter(|a| !a.trim().is_empty()).unwrap_or(&s.artist))
+            .filter(|n| !n.trim().is_empty())
+            .filter_map(|n| {
+                let folded = prestissimo_library::fold(n);
+                seen.insert(folded.clone()).then(|| (n.to_string(), folded))
+            })
+            .collect();
         FakeCatalog {
             songs,
             text,
@@ -161,6 +198,7 @@ impl FakeCatalog {
             album_by_id,
             album_ids,
             album_keys,
+            artist_names,
             playlists: Vec::new(),
             playlist_tracks: Vec::new(),
         }
@@ -299,6 +337,23 @@ fn query_words(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names (with their folded forms) every folded word of `query` starts a folded word of, best
+/// first: an exact name, then shorter names, then the folded name. At most `limit`.
+fn by_name<'a>(names: &'a [(String, String)], query: &str, limit: usize) -> Vec<&'a str> {
+    let q = prestissimo_library::fold(query);
+    let terms: Vec<&str> = q.split(' ').filter(|t| !t.is_empty()).collect();
+    if terms.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut hits: Vec<(bool, usize, &str, &str)> = names
+        .iter()
+        .filter(|(_, f)| terms.iter().all(|t| f.split(' ').any(|w| w.starts_with(t))))
+        .map(|(n, f)| (*f != q, n.chars().count(), f.as_str(), n.as_str()))
+        .collect();
+    hits.sort_unstable();
+    hits.into_iter().take(limit).map(|h| h.3).collect()
+}
+
 impl Catalog for FakeCatalog {
     fn search_local(&self, query: &str, limit: usize) -> Result<Vec<Song>> {
         let words = query_words(query);
@@ -349,6 +404,27 @@ impl Catalog for FakeCatalog {
             .iter()
             .map(|a| a.catalog_id.as_deref().is_some_and(|id| self.album_ids.contains(id)) || self.album_keys.contains(&album_key(a)))
             .collect())
+    }
+
+    /// The names the songs go under (album artist, else artist), one per folded name; every
+    /// word of the query must start a word of the name (folded: case and accents aside); an
+    /// exact name first, then shorter names.
+    fn search_artists(&self, query: &str, limit: usize) -> Result<Vec<Artist>> {
+        Ok(by_name(&self.artist_names, query, limit).into_iter().map(|n| Artist { name: n.to_string(), ..Artist::default() }).collect())
+    }
+
+    fn search_playlists(&self, query: &str, limit: usize) -> Result<Vec<Playlist>> {
+        let names: Vec<(String, String)> = self.playlists.iter().map(|p| (p.name.clone(), prestissimo_library::fold(&p.name))).collect();
+        let hits = by_name(&names, query, limit);
+        // By position, so two playlists of one name are both found.
+        let mut out = Vec::with_capacity(hits.len());
+        let mut used: HashSet<usize> = HashSet::new();
+        for n in hits {
+            if let Some(i) = (0..self.playlists.len()).find(|&i| self.playlists[i].name == n && used.insert(i)) {
+                out.push(self.playlists[i].clone());
+            }
+        }
+        Ok(out)
     }
 
     fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
@@ -500,6 +576,34 @@ mod tests {
     }
 
     #[test]
+    fn artists_and_playlists_match_every_word_by_name_case_and_accents_aside() {
+        let mut compilation = song("Ace of Spades", "Mot\u{f6}rhead", "Loud", 1);
+        compilation.album_artist = Some("Various Artists".into());
+        let c = FakeCatalog::new(vec![
+            song("Halo", "Beyonc\u{e9}", "I Am", 1),
+            song("Single Ladies", "beyonc\u{e9}", "Dangerously", 1),
+            song("Hopp\u{ed}polla", "Sigur R\u{f3}s", "Takk", 1),
+            song("Halo Song", "Halo Benders", "God Don't Make", 1),
+            compilation,
+        ])
+        .with_playlist(Playlist { name: "Late Night Drive".into(), ..Playlist::default() }, vec![0])
+        .with_playlist(Playlist { name: "Night".into(), ..Playlist::default() }, vec![1])
+        .with_playlist(Playlist { name: "Caf\u{e9} Mornings".into(), ..Playlist::default() }, vec![]);
+        let artists = |q: &str| c.search_artists(q, 10).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>();
+        assert_eq!(artists("BEYONCE"), ["Beyonc\u{e9}"], "one artist however it is spelt (as first met)");
+        assert_eq!(artists("ros"), ["Sigur R\u{f3}s"]);
+        assert_eq!(artists("various"), ["Various Artists"]);
+        assert!(artists("motorhead").is_empty(), "a compilation's song goes under its album artist");
+        assert!(artists("eyonce").is_empty(), "a word starts with each term");
+        assert!(artists(" ").is_empty());
+        let playlists = |q: &str| c.search_playlists(q, 10).unwrap().into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(playlists("night"), ["Night", "Late Night Drive"], "an exact name first");
+        assert_eq!(playlists("CAFE"), ["Caf\u{e9} Mornings"]);
+        assert!(playlists("night cafe").is_empty());
+        assert_eq!(c.search_playlists("night", 1).unwrap()[0].library_id.as_deref(), Some("p.00001"));
+    }
+
+    #[test]
     fn demo_library_of_50k_builds_and_searches_within_budget() {
         let t = Instant::now();
         let c = FakeCatalog::demo(50_000);
@@ -541,6 +645,12 @@ impl Catalog for prestissimo_library::Library {
     fn owned_albums(&self, albums: &[Album]) -> Result<Vec<bool>> {
         prestissimo_library::Library::owned_albums(self, albums)
     }
+    fn search_artists(&self, query: &str, limit: usize) -> Result<Vec<Artist>> {
+        prestissimo_library::Library::search_artists(self, query, limit)
+    }
+    fn search_playlists(&self, query: &str, limit: usize) -> Result<Vec<Playlist>> {
+        prestissimo_library::Library::search_playlists(self, query, limit)
+    }
     fn songs(&self, offset: usize, limit: usize) -> Result<Vec<Song>> {
         prestissimo_library::Library::songs(self, prestissimo_library::SongSort::Name, offset, limit)
     }
@@ -561,5 +671,8 @@ impl Catalog for prestissimo_library::Library {
             Some(id) => prestissimo_library::Library::playlist_songs(self, id),
             None => Ok(Vec::new()),
         }
+    }
+    fn last_synced(&self) -> Option<String> {
+        prestissimo_library::Library::last_synced(self).ok().flatten()
     }
 }

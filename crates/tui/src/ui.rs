@@ -5,7 +5,7 @@
 //! Layout, top to bottom: tabs, title or search box, column headings, the list (with the lyrics
 //! pane on its right when shown), a rule, now playing, progress, status.
 
-use crate::app::{playable, App, CatalogState, Cursor, PlayState, SearchState, View};
+use crate::app::{playable, App, Cursor, PlayState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::queue::Repeat;
@@ -26,6 +26,16 @@ mod actions_ui;
 /// with the helpers here.
 #[path = "pages_ui.rs"]
 mod pages_ui;
+
+/// The search view: its box and its sections (SEARCH track): a child module, so it draws with the
+/// helpers here.
+#[path = "search_ui.rs"]
+mod search_ui;
+
+/// Settings and the keys overlay (SETTINGS track): a child module, so it draws with the helpers
+/// here.
+#[path = "settings_ui.rs"]
+mod settings_ui;
 
 /// Tabs, title or search box, column headings.
 pub const HEADER_ROWS: u16 = 3;
@@ -74,6 +84,11 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     }
     let page = app.shown_page();
     let cursor = match page {
+        // Settings covers the view while open (see [`settings_ui`]).
+        _ if app.settings_open() => {
+            settings_ui::title(buf, Rect { height: 1, ..main }, app);
+            None
+        }
         Some(p) => {
             pages_ui::title(buf, Rect { height: 1, ..main }, app, p);
             None
@@ -81,7 +96,7 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         None => title(buf, Rect { height: 1, ..main }, app),
     };
     let body = Rect { y: main.y + 1, height: rows + 1, ..main };
-    if app.show_lyrics {
+    if app.show_lyrics && !app.settings_open() {
         if body.width >= 70 {
             let lw = body.width * 2 / 5;
             content(buf, Rect { width: body.width - lw, ..body }, app);
@@ -95,6 +110,10 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     footer(buf, Rect::new(area.x, area.y + area.height - FOOTER_ROWS, area.width, FOOTER_ROWS), app);
     // An open actions menu or dialog goes over everything (and has the text cursor, if any).
     if let Some(at) = actions_ui::overlay(buf, area, app) {
+        return at;
+    }
+    // So do the keys overlay and Settings' questions.
+    if let Some(at) = settings_ui::overlay(buf, area, app) {
         return at;
     }
     cursor
@@ -236,6 +255,10 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
 
 /// The view's list, or the page shown (see [`pages_ui`]).
 fn content<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
+    if app.settings_open() {
+        settings_ui::body(buf, area, app);
+        return;
+    }
     match app.shown_page() {
         Some(p) => pages_ui::body(buf, area, app, p),
         None => list(buf, area, app),
@@ -252,57 +275,7 @@ fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) 
         put(buf, x, r.y, s.as_str(), r.right().saturating_sub(x), muted);
     };
     match app.view {
-        View::Search => {
-            let s = &app.search;
-            if let Some(a) = &s.album {
-                // An album opened from the results: where it came from, as the Albums view says.
-                let mut x = put(buf, r.x + 1, r.y, "Search › ", r.width, muted);
-                x = put(buf, x, r.y, &a.open.item.name, r.right().saturating_sub(x), heading);
-                x = put(buf, x, r.y, " · ", r.right().saturating_sub(x), muted);
-                x = put(buf, x, r.y, &a.open.item.artist, r.right().saturating_sub(x), muted);
-                if a.from_catalog {
-                    put(buf, x, r.y, " · Apple Music", r.right().saturating_sub(x), muted);
-                }
-                return None;
-            }
-            let focused = app.search_focused();
-            let prompt = if focused { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted };
-            let x = put(buf, r.x, r.y, " / ", r.width, prompt);
-            let mut count = StackStr::new();
-            if !s.query.trim().is_empty() {
-                let (n, albums) = (s.results.len(), s.albums.len());
-                let _ = match n {
-                    0 if albums > 0 => Ok(()),
-                    0 if s.catalog_shown() => write!(count, "none in your library "),
-                    0 => write!(count, "no matches "),
-                    n if n >= crate::app::SEARCH_LIMIT => write!(count, "{}+ songs ", thousands(n).as_str()),
-                    1 => write!(count, "1 song "),
-                    n => write!(count, "{} songs ", thousands(n).as_str()),
-                };
-                if albums > 0 {
-                    let sep = if n > 0 { "· " } else { "" };
-                    let _ = if albums == 1 { write!(count, "{sep}1 album ") } else { write!(count, "{sep}{albums} albums ") };
-                }
-                let more = s.catalog.songs.len() + s.catalog.albums.len();
-                if s.catalog_shown() && more > 0 {
-                    let _ = write!(count, "· {more} on Apple Music ");
-                }
-            }
-            let count_x = put_right(buf, r.right(), r.y, count.as_str(), x, muted);
-            let room = count_x.saturating_sub(x + 1);
-            if s.query.is_empty() {
-                let hint = match (focused, app.catalog_search_on()) {
-                    (true, true) => "type to search your library and Apple Music",
-                    (true, false) => "type to search your library",
-                    (false, true) => "press / to search your library and Apple Music",
-                    (false, false) => "press / to search your library",
-                };
-                put(buf, x, r.y, hint, room, Style::new().fg(DIM));
-            } else {
-                put(buf, x, r.y, &s.query, room, Style::new());
-            }
-            focused.then(|| Position::new((x + width(&s.query[..s.caret]) as u16).min(r.right() - 1), r.y))
-        }
+        View::Search => search_ui::title(buf, r, app),
         View::Songs => {
             count_line(buf, "Songs", app.songs.total, "songs");
             None
@@ -388,37 +361,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
     let by_id = Current::Id(current_id);
     let state = app.player.state;
     match app.view {
-        View::Search => {
-            let s = &app.search;
-            if let Some(a) = &s.album {
-                // An album opened from the results: its tracks like any opened album, or a word
-                // on where they are.
-                let o = &a.open;
-                if !o.songs.is_empty() {
-                    opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), by_id, state);
-                    return;
-                }
-                song_headings(buf, head);
-                let msg = match (&a.loading, a.from_catalog) {
-                    (Some(_), _) => "Loading...",
-                    (None, true) => "This album could not be loaded from Apple Music",
-                    (None, false) => "No songs of this album are in your library",
-                };
-                centered(buf, rows, msg, Style::new().fg(DIM));
-                return;
-            }
-            song_headings(buf, head);
-            if s.row_count() == 0 {
-                let msg = match (s.query.trim().is_empty(), app.catalog_search_on()) {
-                    (true, true) => "Search your library and Apple Music: press / and type",
-                    (true, false) => "Search your library: press / and type",
-                    (false, _) => "No songs match",
-                };
-                centered(buf, rows, msg, Style::new().fg(DIM));
-            } else {
-                search_rows(buf, rows, s, by_id, state);
-            }
-        }
+        View::Search => search_ui::list(buf, area, app, by_id, state),
         View::Songs => {
             song_headings(buf, head);
             let s = &app.songs;
@@ -545,111 +488,6 @@ fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>,
     if actions_ui::loved(song) {
         put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
     }
-}
-
-/// The search view's rows: the library results, the "Albums" section (its header row and the
-/// library albums), then the Apple Music section (its header row, its songs, then its albums'
-/// header and albums), one list under one cursor. Only the visible rows are touched.
-fn search_rows(buf: &mut Buffer, r: Rect, s: &SearchState, current: Current<'_>, state: PlayState) {
-    use crate::app::SearchRow;
-    let c = song_cols(r.x, r.width);
-    let len = s.row_count();
-    let cursor = s.cursor;
-    let end = cursor.top.saturating_add(r.height as usize).min(len);
-    let muted = Style::new().fg(MUTED);
-    for (row, i) in (cursor.top..end).enumerate() {
-        let y = r.y + row as u16;
-        let line = Rect::new(r.x, y, r.width, 1);
-        let item = s.row(i);
-        match item {
-            Some(SearchRow::CatalogHeader) => catalog_header(buf, line, &c, s),
-            Some(SearchRow::AlbumsHeader) => section_header(buf, line, &c, "Albums", album_count(s.albums.len()).as_str(), muted),
-            Some(SearchRow::CatalogAlbumsHeader) => {
-                section_header(buf, line, &c, "Albums on Apple Music", album_count(s.catalog.albums.len()).as_str(), muted)
-            }
-            _ => {
-                if i == cursor.selected {
-                    buf.set_style(line, Style::new().bg(SELECTED_BG));
-                }
-                match item {
-                    Some(SearchRow::Album(a) | SearchRow::CatalogAlbum(a)) => album_row(buf, &c, r.x, y, a),
-                    _ => {
-                        let song = s.song_at(i);
-                        let mark = song.filter(|s| is_current(s, i, current, state)).map(|_| state);
-                        song_row(buf, &c, r.x, y, song, mark);
-                    }
-                }
-            }
-        }
-    }
-    scrollbar(buf, r, len, cursor.top);
-}
-
-/// "1 album", "12 albums".
-fn album_count(n: usize) -> StackStr {
-    let mut s = StackStr::new();
-    let _ = if n == 1 { write!(s, "1 album") } else { write!(s, "{} albums", thousands(n).as_str()) };
-    s
-}
-
-/// One album row of the search view, under the song columns: its name under Title, its artist
-/// under Artist, its year under Album and how many songs it has under Time (wider than a time:
-/// the other columns stop short of it).
-fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, album: &prestissimo_apple::Album) {
-    let muted = Style::new().fg(MUTED);
-    let mut end = c.time_right;
-    if let Some(n) = album.track_count.filter(|&n| n > 0) {
-        let mut s = StackStr::new();
-        let _ = if n == 1 { write!(s, "1 song") } else { write!(s, "{} songs", thousands(n as usize).as_str()) };
-        end = put_right(buf, c.time_right, y, s.as_str(), x, muted).saturating_sub(1);
-    }
-    // A column's width, cut where the song count starts.
-    let room = |col: (u16, u16)| col.1.saturating_sub(1).min(end.saturating_sub(col.0));
-    put(buf, c.title.0, y, &album.name, room(c.title), Style::new());
-    put(buf, c.artist.0, y, &album.artist, room(c.artist), muted);
-    if let Some(year) = album.year {
-        let mut s = StackStr::new();
-        let _ = write!(s, "{year}");
-        put(buf, c.album.0, y, s.as_str(), room(c.album), muted);
-    }
-}
-
-/// A section header of the search view: its title, a note, then a rule to the right edge.
-fn section_header(buf: &mut Buffer, r: Rect, c: &SongCols, title: &str, note: &str, note_style: Style) {
-    let right = r.right().saturating_sub(1);
-    let title_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let mut x = put(buf, c.title.0, r.y, title, right.saturating_sub(c.title.0), title_style);
-    if !note.is_empty() {
-        x = put(buf, x + 2, r.y, note, right.saturating_sub(x + 2), note_style);
-    }
-    if right > x + 2 {
-        hline(buf, x + 1, r.y, right - x - 1, "─", Style::new().fg(DIM));
-    }
-}
-
-/// The Apple Music section's header: its title, then how the search stands (searching, the
-/// short reason it failed, or how many songs it found), then a rule to the right edge.
-fn catalog_header(buf: &mut Buffer, r: Rect, c: &SongCols, s: &SearchState) {
-    let mut found = StackStr::new();
-    let (note, style) = match &s.catalog.state {
-        CatalogState::Off => ("", Style::new()),
-        CatalogState::Pending => ("Searching Apple Music...", Style::new().fg(MUTED)),
-        CatalogState::Failed(why) => (why.as_str(), Style::new().fg(WARN)),
-        CatalogState::Ready => {
-            let (songs, albums) = (s.catalog.songs.len(), s.catalog.albums.len());
-            let _ = match (songs, s.catalog.found() + s.catalog.albums_found()) {
-                (_, 0) => write!(found, "no matches"),
-                (0, _) if albums == 0 => write!(found, "every match is in your library"),
-                // Only albums to show: their own header counts them.
-                (0, _) if s.catalog.found() == 0 => write!(found, "no songs"),
-                (0, _) => write!(found, "every song found is in your library"),
-                (1, _) => write!(found, "1 more song"),
-                (n, _) => write!(found, "{n} more songs"),
-            };
-            (found.as_str(), Style::new().fg(MUTED))
-        }
-    };
-    section_header(buf, r, c, "Apple Music", note, style);
 }
 
 type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>);
@@ -946,10 +784,16 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
     let (shown, total) = if active { (p.shown, p.duration) } else { (0.0, 0.0) };
     let mut left = StackStr::new();
     let _ = write!(left, " {} ", clock(shown).as_str());
+    // A live broadcast has no length: LIVE where the duration goes (see [`pages_ui`]).
+    let live = app.playing_live();
     let mut end = StackStr::new();
-    let _ = write!(end, " {} ", clock(total).as_str());
+    if live {
+        let _ = write!(end, " {} ", pages_ui::LIVE);
+    } else {
+        let _ = write!(end, " {} ", clock(total).as_str());
+    }
     let bx = put(buf, r.x, y2, left.as_str(), r.width, muted);
-    let ex = put_right(buf, r.right(), y2, end.as_str(), bx, muted);
+    let ex = put_right(buf, r.right(), y2, end.as_str(), bx, if live { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted });
     let bw = ex.saturating_sub(bx);
     let filled = if total > 0.0 { ((shown / total).clamp(0.0, 1.0) * bw as f64).round() as u16 } else { 0 };
     hline(buf, bx, y2, filled, "━", Style::new().fg(ACCENT));
@@ -962,6 +806,8 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
         put(buf, r.x + 1, y3, msg, r.width - 1, Style::new());
     } else if p.state == PlayState::Loading {
         put(buf, r.x + 1, y3, "Loading…", r.width - 1, muted);
+    } else if app.settings_open() {
+        put(buf, r.x + 1, y3, crate::app::settings::HINT, r.width - 1, dim);
     } else {
         let room = r.width - 1;
         put(buf, r.x + 1, y3, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);

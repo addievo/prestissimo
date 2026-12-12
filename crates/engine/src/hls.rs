@@ -1,5 +1,6 @@
 //! The media playlists Apple serves for a track: one fragmented MP4 file addressed by byte
-//! ranges (an `EXT-X-MAP` init segment, then ~10 s segments), under one CENC key.
+//! ranges (an `EXT-X-MAP` init segment, then ~10 s segments), under one CENC key. A radio
+//! episode's playlist names a file per segment instead (see crate::radio): [`MediaPlaylist::urls`].
 
 use anyhow::{anyhow, Result};
 
@@ -12,13 +13,17 @@ pub struct Segment {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaPlaylist {
-    /// Absolute URL of the MP4 file all ranges refer to.
+    /// Absolute URL of the MP4 file all ranges refer to (with [`MediaPlaylist::urls`], the init
+    /// segment's file; an `init` of length 0 is that whole file).
     pub file: String,
     /// The `EXT-X-KEY` URI (`data:;base64,<16-byte key id>`), as the license request names it.
     pub key_uri: String,
     pub key_id: [u8; 16],
     pub init: Segment,
     pub segments: Vec<Segment>,
+    /// A file per segment, in order (radio episodes), whose offsets and lengths are unknown until
+    /// fetched; empty when every segment is a byte range of `file` (songs).
+    pub urls: Vec<String>,
 }
 
 impl MediaPlaylist {
@@ -64,7 +69,7 @@ fn byterange(s: &str) -> Option<(u64, u64)> {
     Some((len.parse().ok()?, off.parse().ok()?))
 }
 
-fn join(base: &str, rel: &str) -> String {
+pub(crate) fn join(base: &str, rel: &str) -> String {
     if rel.starts_with("http") {
         return rel.to_string();
     }
@@ -115,6 +120,7 @@ pub fn parse(text: &str, url: &str) -> Result<MediaPlaylist> {
         key_id,
         init: init.ok_or_else(|| anyhow!("no EXT-X-MAP"))?,
         segments,
+        urls: Vec::new(),
     })
 }
 

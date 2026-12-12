@@ -292,7 +292,14 @@ pub fn serve() -> Result<()> {
         let (client, drm, tx) = (client.clone(), drm.clone(), tx.clone());
         std::thread::spawn(move || {
             prestissimo_media::win::ensure_com();
-            let r = without_panics(&format!("preparing {id}"), || prepare(&client, &drm, &id, position));
+            // Live stations and radio episodes (`ra.` ids) come through the radio path.
+            let r = without_panics(&format!("preparing {id}"), || {
+                if crate::apple::radio::is_radio_id(&id) {
+                    crate::radio::prepare(&client, &drm, &id, position)
+                } else {
+                    prepare(&client, &drm, &id, position)
+                }
+            });
             let _ = tx.send(Msg::Prepared(id, r));
         });
     };
@@ -477,7 +484,9 @@ pub fn serve() -> Result<()> {
                         pending = None;
                     }
                     Command::Prefetch { catalog_ids } => {
-                        wanted = catalog_ids;
+                        // Radio is prepared on Play only: a live window moves on, and a prepared
+                        // one would start behind it.
+                        wanted = catalog_ids.into_iter().filter(|id| !crate::apple::radio::is_radio_id(id)).collect();
                         let now = Instant::now();
                         wanted_since.retain(|id, _| wanted.contains(id));
                         for id in &wanted {
@@ -490,6 +499,9 @@ pub fn serve() -> Result<()> {
                             }
                         }
                     }
+                    // Radio is never warmed (as never prefetched): warming would license its
+                    // stream and start it, muted, without the user asking.
+                    Command::Warm { catalog_id } if crate::apple::radio::is_radio_id(&catalog_id) => {}
                     Command::Warm { catalog_id } => {
                         if warm {
                             out.emit(Event::Warmed { catalog_id, ms: 0 });

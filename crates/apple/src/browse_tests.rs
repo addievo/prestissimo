@@ -361,9 +361,9 @@ fn radio_reads_the_subscriber_tab_and_tells_live_from_algorithmic() {
     assert_eq!(one.subtitle, "Live \u{b7} Test Provider");
     assert_eq!(st(&shelves[0], 1).subtitle, "Live \u{b7} Hits all day");
     assert_eq!(st(&shelves[1], 1).subtitle, "Live");
-    // An episode is a stream, not a run of songs: it cannot play as a station of songs.
-    let episode = st(&shelves[2], 0);
-    assert!(episode.live);
+    // An episode is a radio show item (it plays on its own, see crate::radio), not a station.
+    let Item::Show(episode) = &shelves[2].items[0] else { panic!("not an episode: {:?}", shelves[2].items[0]) };
+    assert!(episode.episode);
     assert_eq!(episode.subtitle, "Test & Show");
     let rock = st(&shelves[3], 0);
     assert!(!rock.live);
