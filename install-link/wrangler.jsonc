@@ -1,0 +1,8 @@
+{
+  // The short install link: `irm prs.adityav.au | iex`.
+  "name": "prestissimo-install-link",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "prs.adityav.au", "custom_domain": true }]
+}

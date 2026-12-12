@@ -45,6 +45,12 @@ param(
 # only Invoke-PrestissimoInstall and Invoke-PrestissimoUninstall touch the real PATH and folders.
 
 $script:PrestissimoRoot = $PSScriptRoot
+# Where the one-line install (`irm .../install.ps1 | iex`) gets the programs: the latest release.
+# PRESTISSIMO_RELEASE_BASE points it elsewhere (a test server, a fork).
+$script:PrestissimoReleaseBase = if ($env:PRESTISSIMO_RELEASE_BASE) { $env:PRESTISSIMO_RELEASE_BASE } else { 'https://github.com/addievo/prestissimo/releases/latest/download' }
+$script:PrestissimoPackage = 'prestissimo-windows-x64.zip'
+# Set when run as `irm ... | iex`: the install then also serves the window it runs in.
+$script:PrestissimoSameWindow = $false
 $script:PrestissimoPrograms = @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')
 # The claude.ai relay Worker's folder in the install folder (`prestissimo connect claude-web` deploys it).
 $script:PrestissimoRelayFolder = 'relay'
@@ -155,6 +161,53 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
 # The folder holding the built programs: target\release in a source checkout, else the folder
 # this script is in (a release download).
+# How this install gets its programs: 'source' (a checkout: build them), 'folder' (they sit next to
+# this script), or 'web' (run as `irm .../install.ps1 | iex`, or none here: download the release).
+function Get-PrestissimoInstallMode {
+    param([string]$Root)
+    if ([string]::IsNullOrEmpty($Root)) { return 'web' }
+    if (Test-PrestissimoSourceCheckout $Root) { return 'source' }
+    $missing = @($script:PrestissimoPrograms | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Root $_) -PathType Leaf) })
+    if ($missing.Count -eq 0) { return 'folder' }
+    return 'web'
+}
+
+# The SHA-256 in a .sha256 file (`<hash>  <name>`, or the hash alone), upper case; '' if none.
+function Get-PrestissimoExpectedHash {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $first = ($Text.Trim().TrimStart([char]0xFEFF) -split '\s+')[0]
+    if ($first -match '^[0-9a-fA-F]{64}$') { return $first.ToUpperInvariant() }
+    return ''
+}
+
+# Downloads the release package and its checksum, checks it, unpacks it into a fresh temporary
+# folder and returns that folder (the four programs, the relay folder and the notices).
+function Get-PrestissimoRelease {
+    param([string]$Base = $script:PrestissimoReleaseBase)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('prestissimo-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $zip = Join-Path $dir $script:PrestissimoPackage
+    $oldProgress = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell's progress bar makes downloads crawl
+    try {
+        Write-Host 'Downloading Prestissimo...'
+        Invoke-WebRequest -UseBasicParsing -Uri "$Base/$($script:PrestissimoPackage)" -OutFile $zip
+        $sum = Invoke-WebRequest -UseBasicParsing -Uri "$Base/$($script:PrestissimoPackage).sha256"
+        $text = if ($sum.Content -is [byte[]]) { [Text.Encoding]::ASCII.GetString($sum.Content) } else { [string]$sum.Content }
+    }
+    finally { $ProgressPreference = $oldProgress }
+    $expected = Get-PrestissimoExpectedHash $text
+    $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    if ($expected -eq '' -or $expected -ne $actual) {
+        throw 'The download does not match its published checksum; nothing was installed. Try again in a minute.'
+    }
+    $out = Join-Path $dir 'files'
+    Expand-Archive -LiteralPath $zip -DestinationPath $out -Force
+    return $out
+}
+
 function Get-PrestissimoSourceDir {
     param([string]$Root)
     if (Test-PrestissimoSourceCheckout $Root) { return (Join-Path $Root 'target\release') }
@@ -397,7 +450,12 @@ function Get-PrestissimoNextSteps {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('')
     $lines.Add("prestissimo is installed in $TargetDir.")
-    $lines.Add('Open a new terminal window first: windows opened before the install, this one too, may not find `prestissimo` yet.')
+    if ($script:PrestissimoSameWindow) {
+        $lines.Add('`prs` works in this window now, and in every new one.')
+    }
+    else {
+        $lines.Add('Open a new terminal window first: windows opened before the install, this one too, may not find `prestissimo` yet.')
+    }
     $lines.Add('Then:')
     if (-not $TokenOk) {
         $lines.Add(('  {0,-35}{1}' -f 'prestissimo setup', 'sign in to Apple Music'))
@@ -422,7 +480,11 @@ function Invoke-PrestissimoInstall {
     param([string]$TargetDir, [switch]$SkipBuild)
     $ErrorActionPreference = 'Stop'
     $root = $script:PrestissimoRoot
-    if ((Test-PrestissimoSourceCheckout $root) -and -not $SkipBuild) {
+    $mode = Get-PrestissimoInstallMode $root
+    if ($mode -eq 'web') {
+        $root = Get-PrestissimoRelease
+    }
+    if ($mode -eq 'source' -and -not $SkipBuild) {
         $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
         $cargo = Join-Path $cargoHome 'bin\cargo.exe'
         if (-not (Test-Path -LiteralPath $cargo) -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -551,6 +613,9 @@ function Invoke-PrestissimoUninstall {
 # Run only when executed, not when dot-sourced (the tests dot-source this file).
 if ($MyInvocation.InvocationName -ne '.') {
     $script:PrestissimoMainRan = $true
+    # Run as `irm ... | iex` (no script file): this window's PATH is the user's own, so `prs`
+    # works in it straight after the install.
+    $script:PrestissimoSameWindow = -not $PSCommandPath
     if ([string]::IsNullOrEmpty($InstallDir)) { $InstallDir = Get-PrestissimoDefaultInstallDir }
     try {
         if ($Uninstall) { Invoke-PrestissimoUninstall -TargetDir $InstallDir -WithData:$RemoveData }
@@ -561,6 +626,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     catch {
         Write-Host "prestissimo install: $($_.Exception.Message)" -ForegroundColor Red
-        exit 1
+        # Run as a file: a failing exit code. Run as `irm ... | iex`: exiting would close the
+        # user's PowerShell window, so the error above is all.
+        if ($PSCommandPath) { exit 1 }
     }
 }

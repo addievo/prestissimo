@@ -338,6 +338,23 @@ try {
     Remove-PrestissimoData -Folders @($roaming, $local, (Join-Path $script:TempRoot 'Missing\prestissimo'))
     Assert-True (-not (Test-Path -LiteralPath $roaming) -and -not (Test-Path -LiteralPath $local)) '-RemoveData deletes both data folders'
 
+    # -- the one-line install (irm ... | iex) ------------------------------------------------------
+    Assert-Equal 'web' (Get-PrestissimoInstallMode '') 'run through iex (no script folder): download the release'
+    $checkout = New-TestFolder 'checkout'
+    [IO.File]::WriteAllText((Join-Path $checkout 'Cargo.toml'), '[workspace]')
+    [IO.File]::WriteAllText((Join-Path $checkout 'build.ps1'), '')
+    Assert-Equal 'source' (Get-PrestissimoInstallMode $checkout) 'a source checkout builds'
+    $unpacked = New-TestFolder 'unpacked'
+    New-FakePrograms $unpacked 'v1'
+    Assert-Equal 'folder' (Get-PrestissimoInstallMode $unpacked) 'the programs beside the script are installed as they are'
+    $lonely = New-TestFolder 'lonely'
+    Assert-Equal 'web' (Get-PrestissimoInstallMode $lonely) 'install.ps1 alone downloads the release'
+    $hash = 'a' * 64
+    Assert-Equal $hash.ToUpperInvariant() (Get-PrestissimoExpectedHash "$hash  prestissimo-windows-x64.zip`n") 'the hash of a sha256sum line'
+    Assert-Equal $hash.ToUpperInvariant() (Get-PrestissimoExpectedHash ([string][char]0xFEFF + $hash)) 'a byte order mark and a bare hash'
+    Assert-Equal '' (Get-PrestissimoExpectedHash '<html>Not Found</html>') 'a page that is no checksum gives none (the install stops)'
+    Assert-Equal '' (Get-PrestissimoExpectedHash '') 'nothing gives none'
+
     # -- the Start menu entry ------------------------------------------------------------------
     $dir = 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'
     $wt = 'C:\Users\Jane Doe\AppData\Local\Microsoft\WindowsApps\wt.exe'
