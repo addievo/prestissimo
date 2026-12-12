@@ -21,7 +21,7 @@ use crate::apple::Client;
 use crate::drm::Drm;
 use crate::meter;
 use crate::outbox::Outbox;
-use crate::player::{prepare, retire, Prepared, Track, TrackEvent, Waker};
+use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
 use am_protocol::{decode, Command, Event};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -90,16 +90,30 @@ pub fn serve() -> Result<()> {
     // Apple (network) and Windows' DRM module (local, ~2 s) start side by side.
     let client = std::thread::spawn(Client::new);
     let drm = Arc::new(Drm::open()?);
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let waker: Waker = {
+        let tx = std::sync::Mutex::new(tx.clone());
+        Arc::new(move || {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(Msg::Wake);
+            }
+        })
+    };
+    // Warm from the seed at once: no network, no license, side by side with the Apple client.
+    let mut warm_track: Option<Track> = load_seed(&drm).and_then(|p| {
+        Track::start(None, &drm, p, 0.0, 0.0, true, Some(waker.clone()))
+            .map_err(|e| eprintln!("seed warm-up failed to start: {e:#}"))
+            .ok()
+    });
+    let mut warming: Option<(String, Instant)> = warm_track.as_ref().map(|_| ("seed".to_string(), Instant::now()));
     let client = client.join().map_err(|_| anyhow::anyhow!("the Apple client thread panicked"))??;
     out.emit(Event::Ready { startup_ms: t0.elapsed().as_millis() as u64 });
-    let idle_limit = Duration::from_secs(
-        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
-    );
-
     let position_every = Duration::from_millis(
         std::env::var("AM_POSITION_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(POSITION_EVERY_DEFAULT_MS).max(5),
     );
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let idle_limit = Duration::from_secs(
+        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
+    );
     {
         let tx = tx.clone();
         std::thread::Builder::new().name("stdin".into()).spawn(move || {
@@ -123,14 +137,6 @@ pub fn serve() -> Result<()> {
             let _ = tx.send(Msg::Cmd(Command::Shutdown));
         })?;
     }
-    let waker: Waker = {
-        let tx = std::sync::Mutex::new(tx.clone());
-        Arc::new(move || {
-            if let Ok(tx) = tx.lock() {
-                let _ = tx.send(Msg::Wake);
-            }
-        })
-    };
     let spawn_prepare = |id: String, position: f64| {
         let (client, drm, tx) = (client.clone(), drm.clone(), tx.clone());
         std::thread::spawn(move || {
@@ -159,8 +165,6 @@ pub fn serve() -> Result<()> {
     let mut failed: HashMap<String, Instant> = HashMap::new();
     // Warm-up: the song being warmed (and when it was asked for), its silent pipeline, and
     // whether this process is warm already.
-    let mut warming: Option<(String, Instant)> = None;
-    let mut warm_track: Option<Track> = None;
     let mut warm = false;
 
     loop {
@@ -197,7 +201,13 @@ pub fn serve() -> Result<()> {
                         // tears the warm-up down off this thread and its own pipeline finishes
                         // warming the protected path.
                         let position = position.unwrap_or(0.0).max(0.0);
-                        warming = None;
+                        // A seed warm-up (silent, no license: it can never become the user's
+                        // song) keeps warming the path alongside the song's preparation and
+                        // retires itself; a licensed warm-up is adopted or torn down.
+                        let seed_warming = warm_track.as_ref().is_some_and(|w| w.catalog_id == "seed");
+                        if !seed_warming {
+                            warming = None;
+                        }
                         let adopt = warm_track.as_ref().is_some_and(|w| w.catalog_id == catalog_id) && position < 1.0;
                         if adopt {
                             if let Some(old) = track.take() {
@@ -215,8 +225,10 @@ pub fn serve() -> Result<()> {
                             pending = None;
                             continue;
                         }
-                        if let Some(w) = warm_track.take() {
-                            retire(w);
+                        if !seed_warming {
+                            if let Some(w) = warm_track.take() {
+                                retire(w);
+                            }
                         }
                         let just_advanced = auto_advanced
                             .as_ref()
@@ -332,6 +344,7 @@ pub fn serve() -> Result<()> {
                 match r {
                     Ok(p) => {
                         failed.remove(&id);
+                        save_seed(&p);
                         eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
                         if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
                             out.emit(Event::Prefetched { catalog_id: id.clone() });
@@ -357,7 +370,7 @@ pub fn serve() -> Result<()> {
             if let Some((id, _)) = warming.as_ref().filter(|(id, _)| prepared.contains_key(id)) {
                 if meter::output_available() {
                     let prep = prepared.remove(id).expect("checked above");
-                    match Track::start(&client, &drm, prep, 0.0, 0.0, true, Some(waker.clone())) {
+                    match Track::start(Some(&client), &drm, prep, 0.0, 0.0, true, Some(waker.clone())) {
                         Ok(t) => warm_track = Some(t),
                         Err(e) => {
                             eprintln!("warm-up failed to start: {e:#}");
@@ -398,7 +411,7 @@ pub fn serve() -> Result<()> {
                 if meter::output_available() {
                     let p = pending.take().expect("checked above");
                     let prep = prepared.remove(&p.catalog_id).expect("checked above");
-                    match Track::start(&client, &drm, prep, volume, p.position, true, Some(waker.clone())) {
+                    match Track::start(Some(&client), &drm, prep, volume, p.position, true, Some(waker.clone())) {
                         Ok(t) => track = Some(t),
                         Err(e) => out.emit(Event::Error { catalog_id: Some(p.catalog_id), message: format!("{e:#}") }),
                     }
@@ -520,7 +533,7 @@ pub fn serve() -> Result<()> {
                 let not_current = track.as_ref().is_none_or(|t| &t.catalog_id != id);
                 if not_current {
                     let prep = prepared.remove(id).expect("checked above");
-                    match Track::start(&client, &drm, prep, volume, 0.0, false, Some(waker.clone())) {
+                    match Track::start(Some(&client), &drm, prep, volume, 0.0, false, Some(waker.clone())) {
                         Ok(n) => next = Some(n),
                         Err(e) => eprintln!("pre-building {id} failed: {e:#}"),
                     }

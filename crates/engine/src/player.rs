@@ -170,7 +170,7 @@ impl Track {
     /// playing; without, it preloads paused (the next track, ready to start on [`Track::resume`]).
     /// `wake` is called whenever engine events arrive, for an event-driven caller.
     pub fn start(
-        client: &Client,
+        client: Option<&Client>,
         drm: &Drm,
         p: Prepared,
         volume: f64,
@@ -242,12 +242,14 @@ impl Track {
         segs[p.start_segment] = Some(Arc::new(p.first.clone()));
         let store = Arc::new(std::sync::Mutex::new(Store { init: p.init.clone(), segs, next_push: p.start_segment + 1 }));
         let streamer = {
-            let (client, feed, pl, store) = (client.clone(), feed.clone(), p.playlist.clone(), store.clone());
+            let (client, feed, pl, store) = (client.cloned(), feed.clone(), p.playlist.clone(), store.clone());
             let (track_id, mut i) = (track.id, p.start_segment + 1);
             std::thread::spawn(move || -> Result<()> {
-                if i >= pl.segments.len() {
+                // No client (a warm-up seed): nothing more to fetch.
+                let Some(client) = client.filter(|_| i < pl.segments.len()) else {
                     feed.end(0);
-                }
+                    return Ok(());
+                };
                 while i < pl.segments.len() {
                     let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
                     trace!("fetch segments {i}..={last} begins");
@@ -424,7 +426,7 @@ pub fn play_once(client: &Client, drm: &Drm, catalog_id: &str, volume: f64, limi
     let t0 = Instant::now();
     let p = prepare(client, drm, catalog_id, 0.0)?;
     eprintln!("  prepared: lookup {} ms, license {} ms, first bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
-    let mut track = Track::start(client, drm, p, volume, 0.0, true, None)?;
+    let mut track = Track::start(Some(client), drm, p, volume, 0.0, true, None)?;
     eprintln!("  pipeline built at {} ms", t0.elapsed().as_millis());
     let meter = crate::meter::Meter::open().ok();
     let (mut peak, mut last_report, started) = (0f32, Instant::now(), Instant::now());
@@ -486,4 +488,65 @@ pub fn retire(track: Track) {
         drop(t);
         trace!("{id} retired in {} ms (off the main thread)", started.elapsed().as_millis());
     });
+}
+
+/// Where the warm-up seed lives: the encrypted init and first segment of a recently prepared
+/// track (unplayable without a license, which is never stored).
+fn seed_dir() -> std::path::PathBuf {
+    crate::apple::cache_dir().join("warm-seed")
+}
+/// A seed is refreshed after this long.
+const SEED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Keeps a prepared track's encrypted bytes as the warm-up seed (once a week at most), on a
+/// thread of its own.
+pub fn save_seed(p: &Prepared) {
+    if p.start_segment != 0 {
+        return;
+    }
+    let dir = seed_dir();
+    let fresh = std::fs::metadata(dir.join("segment.bin"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < SEED_MAX_AGE);
+    if fresh {
+        return;
+    }
+    let (init, first) = (p.init.clone(), p.first.clone());
+    let _ = std::thread::Builder::new().name("seed".into()).spawn(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("init.bin"), &init);
+        let _ = std::fs::write(dir.join("segment.bin"), &first);
+    });
+}
+
+/// The warm-up seed as a track to start with no network and no license: Windows' protected path
+/// does all of its one-time set-up for it (measured: a licensed play right after starts in about
+/// 0.3 s, against 2.5 to 5.7 s cold), then the pipeline fails for want of a key, as intended.
+pub fn load_seed(drm: &Drm) -> Option<Prepared> {
+    let dir = seed_dir();
+    let init = std::fs::read(dir.join("init.bin")).ok().filter(|b| !b.is_empty())?;
+    let first = std::fs::read(dir.join("segment.bin")).ok().filter(|b| !b.is_empty())?;
+    let playlist = MediaPlaylist {
+        file: String::new(),
+        key_uri: String::new(),
+        key_id: [0; 16],
+        init: crate::hls::Segment { duration: 0.0, offset: 0, len: init.len() as u64 },
+        segments: vec![crate::hls::Segment { duration: 10.0, offset: init.len() as u64, len: first.len() as u64 }],
+    };
+    let (tx, _events) = mpsc::channel();
+    let session = playready::session(&drm.cdm, tx).ok()?; // no request: no license, by design
+    Some(Prepared {
+        catalog_id: "seed".into(),
+        playlist,
+        license: License { session },
+        init,
+        start_segment: 0,
+        first,
+        prepared_at: Instant::now(),
+        lookup_ms: 0,
+        license_ms: 0,
+        bytes_ms: 0,
+    })
 }

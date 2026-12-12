@@ -61,6 +61,63 @@ fn main() -> Result<()> {
         idle("after factory (2)");
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("diag-nolicense-warm") {
+        // Experiment: does a protected pipeline WITHOUT a license warm Windows' protected path?
+        // `diag-nolicense-warm <id> warm|control` in a fresh process each.
+        let id = args.get(1).cloned().unwrap_or_else(|| "1708274783".into());
+        let warm_first = args.get(2).map(String::as_str) == Some("warm");
+        let t = Instant::now();
+        am_media::win::ensure_com();
+        let client = apple::Client::new()?;
+        let drm = drm::Drm::open()?;
+        eprintln!("[{:>6} ms] client and DRM module ready", t.elapsed().as_millis());
+        if warm_first {
+            // Encrypted bytes only: stream lookup and the first segment, no license request.
+            let assets = client.web_playback(&id)?;
+            let asset = assets.iter().find(|a| a.flavor.ends_with("ctrp256")).ok_or_else(|| anyhow::anyhow!("no ctrp256"))?;
+            let pl = hls::parse(&client.get_text(&asset.url)?, &asset.url)?;
+            let mut all = client.get_range(&pl.file, pl.init.offset, pl.end_of(0) - 1)?;
+            let first = all.split_off(pl.init.len as usize);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let session = am_media::win::playready::session(&drm.cdm, tx)?; // no request, no license
+            let p = player::Prepared {
+                catalog_id: id.clone(), playlist: pl, license: drm::License { session }, init: all, start_segment: 0, first,
+                prepared_at: Instant::now(), lookup_ms: 0, license_ms: 0, bytes_ms: 0,
+            };
+            let w0 = Instant::now();
+            let mut w = player::Track::start(Some(&client), &drm, p, 0.0, 0.0, true, None)?;
+            let mut seen = Vec::new();
+            while w0.elapsed() < Duration::from_secs(12) {
+                for e in w.poll() {
+                    seen.push(format!("{e:?} at {} ms", w0.elapsed().as_millis()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            eprintln!("[{:>6} ms] no-license pipeline events over 12 s: {seen:?}", t.elapsed().as_millis());
+            player::retire(w);
+        }
+        let p0 = Instant::now();
+        let p = player::prepare(&client, &drm, &id, 0.0)?;
+        let prep_ms = p0.elapsed().as_millis();
+        let s0 = Instant::now();
+        let mut track = player::Track::start(Some(&client), &drm, p, 0.0, 0.0, true, None)?;
+        loop {
+            if track.poll().iter().any(|e| matches!(e, player::TrackEvent::Playing { .. })) {
+                break;
+            }
+            if s0.elapsed() > Duration::from_secs(30) {
+                anyhow::bail!("licensed play never started");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!(
+            "{}: licensed play: prepare {prep_ms} ms, pipeline to first audio {} ms (process age {} ms)",
+            if warm_first { "after no-license warm" } else { "control (cold)" },
+            s0.elapsed().as_millis(),
+            t.elapsed().as_millis()
+        );
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("search") {
         // `am-engine search <terms>`: the first catalogue song, as "<id>\t<artist - title>".
         let client = apple::Client::new()?;
