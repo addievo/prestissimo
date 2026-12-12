@@ -504,6 +504,11 @@ pub fn serve() -> Result<()> {
                         }
                     }
                     Command::Shutdown => {
+                        // Silence first: the app is gone (or quitting), and tearing a protected
+                        // pipeline down can take a while. Muting is immediate.
+                        for t in [&track, &next, &warm_track].into_iter().flatten() {
+                            let _ = t.set_volume(0.0);
+                        }
                         out.emit(Event::Exiting { reason: "shutdown".into() });
                         return leave(out, move || drop((track, next, warm_track)));
                     }

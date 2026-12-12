@@ -102,6 +102,17 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     });
     println!("n -> next song playing: {} ms", next.as_millis());
 
+    // The song runs out: the next one starts by itself (jump to 3 s before the end and wait).
+    let before_end = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+    let length = app.player().duration;
+    assert!(length > 10.0, "song length {length}");
+    let _ = app.handle_control(prestissimo_protocol::control::ControlRequest::Seek { seconds: length - 3.0 });
+    let advanced = pump(&mut app, Duration::from_secs(20), |a| {
+        a.player().state == PlayState::Playing && a.queue().current().and_then(|s| s.catalog_id.as_deref()) != Some(&before_end)
+    })
+    .unwrap_or_else(|| panic!("the next song did not start by itself after the end: state {:?}, status {:?}", app.player().state, app.status()));
+    println!("song ran out -> next song playing by itself: {} ms after the jump (incl. the last 3 s)", advanced.as_millis());
+
     // Pause and resume.
     press(&mut app, KeyCode::Char(' '));
     let paused = pump(&mut app, Duration::from_secs(5), |a| a.player().state == PlayState::Paused).expect("paused");

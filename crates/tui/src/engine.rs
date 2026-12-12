@@ -416,6 +416,10 @@ impl Launch {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().with_context(|| format!("starting the engine {}", self.program.display()))?;
+        // The engine (and the protected audio process it starts) dies with this process, however
+        // this process ends: a closed window, Ctrl+C, Task Manager. Music never outlives the app.
+        #[cfg(windows)]
+        tie_to_this_process(&child);
         match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => Ok((child, stdin, stdout)),
             _ => {
@@ -760,6 +764,50 @@ pub(crate) fn read_events<R: Read>(
 pub fn log_line(path: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Puts `child` in this process's kill-on-close job: when this process ends, by any means, its
+/// last handle to the job closes and Windows ends every process in it at once. Children the
+/// engine starts (Media Foundation's protected audio process) join the job with it.
+#[cfg(windows)]
+pub(crate) fn tie_to_this_process(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // One job for the whole process, never closed by hand: its handle closes when the process ends.
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| {
+        // SAFETY: creating an unnamed job and setting its limits; the handle is kept for good.
+        unsafe {
+            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).inspect_err(|e| {
+                if std::env::var_os("PRESTISSIMO_JOB_DEBUG").is_some() {
+                    eprintln!("creating the job: {e:?}");
+                }
+            }).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            Some(job.0 as isize)
+        }
+    });
+    if let Some(job) = job {
+        // SAFETY: both handles are valid; a failure only means the engine is not tied (it still
+        // stops when its command pipe closes).
+        let tied = unsafe { AssignProcessToJobObject(HANDLE(*job as *mut std::ffi::c_void), HANDLE(child.as_raw_handle())) };
+        if std::env::var_os("PRESTISSIMO_JOB_DEBUG").is_some() {
+            eprintln!("tie engine {} to the job: {tied:?}", child.id());
+        }
     }
 }
 
