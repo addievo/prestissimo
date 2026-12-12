@@ -42,11 +42,19 @@ const AUTO_ADVANCE_GRACE: Duration = Duration::from_secs(3);
 /// A prefetch that failed (an id that is unavailable, a network error) is not retried for this
 /// long: without it a bad id in the wanted set was retried on every loop pass.
 const FAILED_BACKOFF: Duration = Duration::from_secs(60);
+/// A newly wanted song is prepared only once it has stayed wanted this long: the TUI sends the
+/// song under the cursor, and scrolling through a list must not fire a license request per row.
+const DWELL: Duration = Duration::from_millis(400);
+/// Prepared songs no longer wanted are kept this long (at most `KEEP_PREPARED` of them), so moving
+/// the cursor back and forth does not throw finished work away.
+const KEEP_UNWANTED: Duration = Duration::from_secs(60);
+const KEEP_PREPARED: usize = 10;
 
 /// The wanted ids to start preparing now, in order: not prepared, not in flight, not playing or
 /// pre-built, not failed within [`FAILED_BACKOFF`], and only as many as free worker slots.
 fn to_prefetch<'a>(
     wanted: &'a [String],
+    dwelled: impl Fn(&str) -> bool,
     is_prepared: impl Fn(&str) -> bool,
     inflight: &HashSet<String>,
     live: &[&str],
@@ -57,7 +65,7 @@ fn to_prefetch<'a>(
     let free = max_workers.saturating_sub(inflight.len());
     wanted
         .iter()
-        .filter(|id| !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()))
+        .filter(|id| dwelled(id) && !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()))
         .filter(|id| failed.get(*id).is_none_or(|at| now.duration_since(*at) >= FAILED_BACKOFF))
         .take(free)
         .collect()
@@ -79,8 +87,10 @@ pub fn serve() -> Result<()> {
     let t0 = Instant::now();
     let out = Outbox::new(std::io::stdout());
     am_media::win::ensure_com();
-    let client = Client::new()?;
+    // Apple (network) and Windows' DRM module (local, ~2 s) start side by side.
+    let client = std::thread::spawn(Client::new);
     let drm = Arc::new(Drm::open()?);
+    let client = client.join().map_err(|_| anyhow::anyhow!("the Apple client thread panicked"))??;
     out.emit(Event::Ready { startup_ms: t0.elapsed().as_millis() as u64 });
     let idle_limit = Duration::from_secs(
         std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
@@ -136,6 +146,8 @@ pub fn serve() -> Result<()> {
     let mut prepared: HashMap<String, Prepared> = HashMap::new();
     let mut inflight: HashSet<String> = HashSet::new();
     let mut wanted: Vec<String> = Vec::new();
+    // When each wanted id first became wanted (for the dwell).
+    let mut wanted_since: HashMap<String, Instant> = HashMap::new();
     let mut pending: Option<Pending> = None;
     let mut volume = 1.0f64;
     let mut last_active = Instant::now();
@@ -155,13 +167,20 @@ pub fn serve() -> Result<()> {
         // Sleep until a message, the next position report, a device re-check or the idle exit.
         let playing = track.as_ref().is_some_and(|t| t.is_playing());
         let now = Instant::now();
-        let deadline = if playing {
+        let mut deadline = if playing {
             next_position
         } else if pending.is_some() {
             last_device_check + DEVICE_RECHECK
         } else {
             last_active + idle_limit
         };
+        // Wake when a wanted song's dwell is over (if it still needs preparing).
+        for (id, since) in &wanted_since {
+            let due = *since + DWELL;
+            if due > now && !prepared.contains_key(id) && !inflight.contains(id) {
+                deadline = deadline.min(due);
+            }
+        }
         let msg = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
             Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -173,12 +192,32 @@ pub fn serve() -> Result<()> {
                 last_active = Instant::now();
                 match cmd {
                     Command::Play { catalog_id, position } => {
-                        // A real Play takes over from a warm-up (its pipeline warms the path too).
+                        // The user's choice wins over any warm-up. Playing the very song being
+                        // warmed adopts its pipeline (real volume, from 0:00); any other song
+                        // tears the warm-up down off this thread and its own pipeline finishes
+                        // warming the protected path.
+                        let position = position.unwrap_or(0.0).max(0.0);
+                        warming = None;
+                        let adopt = warm_track.as_ref().is_some_and(|w| w.catalog_id == catalog_id) && position < 1.0;
+                        if adopt {
+                            if let Some(old) = track.take() {
+                                retire(old);
+                            }
+                            out.emit(Event::Loading { catalog_id: catalog_id.clone() });
+                            play_asked = Instant::now();
+                            let mut w = warm_track.take().expect("checked above");
+                            let _ = w.set_volume(volume);
+                            let _ = w.seek(0.0);
+                            if !w.is_playing() {
+                                let _ = w.resume();
+                            }
+                            track = Some(w);
+                            pending = None;
+                            continue;
+                        }
                         if let Some(w) = warm_track.take() {
                             retire(w);
                         }
-                        warming = None;
-                        let position = position.unwrap_or(0.0).max(0.0);
                         let just_advanced = auto_advanced
                             .as_ref()
                             .is_some_and(|(id, at)| id == &catalog_id && at.elapsed() < AUTO_ADVANCE_GRACE);
@@ -257,11 +296,16 @@ pub fn serve() -> Result<()> {
                     }
                     Command::Prefetch { catalog_ids } => {
                         wanted = catalog_ids;
-                        prepared.retain(|id, _| {
-                            wanted.contains(id) || pending.as_ref().is_some_and(|p| &p.catalog_id == id)
-                        });
+                        let now = Instant::now();
+                        wanted_since.retain(|id, _| wanted.contains(id));
+                        for id in &wanted {
+                            wanted_since.entry(id.clone()).or_insert(now);
+                        }
                         if next.as_ref().is_some_and(|n| wanted.first() != Some(&n.catalog_id)) {
-                            next = None; // the queue changed: the pre-built track is no longer next
+                            // No longer first: torn down off this thread (a teardown can block).
+                            if let Some(n) = next.take() {
+                                retire(n);
+                            }
                         }
                     }
                     Command::Warm { catalog_id } => {
@@ -371,12 +415,15 @@ pub fn serve() -> Result<()> {
         if let Some(t) = track.as_mut() {
             for e in t.poll() {
                 match e {
-                    TrackEvent::Playing { first } => out.emit(Event::Playing {
+                    TrackEvent::Playing { first } => {
+                        warm = true;
+                        out.emit(Event::Playing {
                         catalog_id: t.catalog_id.clone(),
                         position: t.position(),
                         duration: t.duration,
                         first_audio_ms: first.then(|| play_asked.elapsed().as_millis() as u64),
-                    }),
+                        })
+                    }
                     TrackEvent::Paused => {}
                     TrackEvent::Ended => {
                         out.emit(Event::Ended { catalog_id: t.catalog_id.clone() });
@@ -394,7 +441,9 @@ pub fn serve() -> Result<()> {
             for e in n.poll() {
                 if let TrackEvent::Error(m) = e {
                     eprintln!("pre-built {} failed: {m}", n.catalog_id);
-                    next = None;
+                    if let Some(n) = next.take() {
+                        retire(n);
+                    }
                     break;
                 }
             }
@@ -428,11 +477,34 @@ pub fn serve() -> Result<()> {
         }
 
         // Keep the wanted set warm, a few at a time, and drop stale preparations.
-        prepared.retain(|_, p| p.prepared_at.elapsed() < PREPARED_TTL);
+        prepared.retain(|id, p| {
+            p.prepared_at.elapsed() < PREPARED_TTL
+                && (wanted.contains(id)
+                    || pending.as_ref().is_some_and(|q| &q.catalog_id == id)
+                    || p.prepared_at.elapsed() < KEEP_UNWANTED)
+        });
+        if prepared.len() > KEEP_PREPARED {
+            let mut by_age: Vec<(String, Instant)> = prepared.iter().map(|(k, v)| (k.clone(), v.prepared_at)).collect();
+            by_age.sort_by_key(|(_, at)| *at);
+            for (id, _) in by_age.into_iter().take(prepared.len() - KEEP_PREPARED) {
+                if !wanted.contains(&id) {
+                    prepared.remove(&id);
+                }
+            }
+        }
         failed.retain(|_, at| at.elapsed() < FAILED_BACKOFF);
         let live: Vec<&str> = track.iter().chain(next.iter()).map(|t| t.catalog_id.as_str()).collect();
         let start: Vec<String> =
-            to_prefetch(&wanted, |id| prepared.contains_key(id), &inflight, &live, &failed, Instant::now(), MAX_PREFETCH_WORKERS)
+            to_prefetch(
+                &wanted,
+                |id| wanted_since.get(id).is_none_or(|t| t.elapsed() >= DWELL),
+                |id| prepared.contains_key(id),
+                &inflight,
+                &live,
+                &failed,
+                Instant::now(),
+                MAX_PREFETCH_WORKERS,
+            )
                 .into_iter()
                 .cloned()
                 .collect();
@@ -441,8 +513,9 @@ pub fn serve() -> Result<()> {
             spawn_prepare(id, 0.0);
         }
 
-        // Pre-build the next track paused while one is playing.
-        if track.is_some() && next.is_none() {
+        // Pre-build the first wanted track paused: the next one while a track plays, or the song
+        // under the cursor while idle, so Play on it is just "start".
+        if next.is_none() && pending.is_none() {
             if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id)) {
                 let not_current = track.as_ref().is_none_or(|t| &t.catalog_id != id);
                 if not_current {
@@ -482,11 +555,22 @@ mod tests {
         failed.insert("bad".to_string(), now);
         let none = HashSet::new();
         let pick = |at: Instant| -> Vec<String> {
-            to_prefetch(&wanted, |_| false, &none, &[], &failed, at, 3).into_iter().cloned().collect()
+            to_prefetch(&wanted, |_| true, |_| false, &none, &[], &failed, at, 3).into_iter().cloned().collect()
         };
         assert_eq!(pick(now), ids(&["good"]));
         assert_eq!(pick(now + Duration::from_secs(59)), ids(&["good"]));
         assert_eq!(pick(now + FAILED_BACKOFF), ids(&["bad", "good"]));
+    }
+
+    #[test]
+    fn a_song_is_prepared_only_after_it_stayed_wanted_for_the_dwell() {
+        let wanted = ids(&["scrolled-past", "settled"]);
+        let none = HashSet::new();
+        let picked: Vec<String> = to_prefetch(&wanted, |id| id == "settled", |_| false, &none, &[], &HashMap::new(), Instant::now(), 3)
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(picked, ids(&["settled"]));
     }
 
     #[test]
@@ -495,6 +579,7 @@ mod tests {
         let inflight: HashSet<String> = ["b".to_string()].into();
         let picked: Vec<String> = to_prefetch(
             &wanted,
+            |_| true,
             |id| id == "a",
             &inflight,
             &["c"],
@@ -508,6 +593,6 @@ mod tests {
         // 3 workers, 1 busy: two slots, filled in order with the ids that still need work.
         assert_eq!(picked, ids(&["d", "e"]));
         let full: HashSet<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
-        assert!(to_prefetch(&wanted, |_| false, &full, &[], &HashMap::new(), Instant::now(), 3).is_empty());
+        assert!(to_prefetch(&wanted, |_| true, |_| false, &full, &[], &HashMap::new(), Instant::now(), 3).is_empty());
     }
 }

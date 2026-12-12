@@ -40,6 +40,9 @@ fn main() -> anyhow::Result<()> {
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
     // warm up the first time, and this pays that before the first Play instead of on it.
     app.enable_auto_warm();
+    // Prepare the song under the cursor too (after a short dwell, engine side), so Enter on it
+    // starts like a skip to the next track.
+    app.enable_highlight_prefetch();
     if empty {
         app.set_status("Syncing your Apple Music library...");
     }

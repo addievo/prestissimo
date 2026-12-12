@@ -316,6 +316,8 @@ pub struct App<C, E> {
     /// where command sequences are asserted exactly; `main` turns it on).
     auto_warm: bool,
     last_warm: Option<Instant>,
+    /// Also prefetch the song under the cursor (on in `main`, off in tests).
+    prefetch_highlight: bool,
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -349,6 +351,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             lyrics_requested: None,
             auto_warm: false,
             last_warm: None,
+            prefetch_highlight: false,
         };
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
@@ -363,6 +366,27 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn enable_auto_warm(&mut self) {
         self.auto_warm = true;
         self.maybe_warm();
+    }
+
+    /// Prefetches the song under the cursor too, so Enter on it plays like a skip to the next
+    /// track. The engine waits until a song has stayed under the cursor a moment before
+    /// preparing it, so scrolling costs nothing.
+    pub fn enable_highlight_prefetch(&mut self) {
+        self.prefetch_highlight = true;
+        self.update_prefetch();
+    }
+
+    /// The playable song under the cursor in a song list (not the album or playlist pickers,
+    /// and not the queue, whose upcoming songs are prefetched anyway).
+    fn highlighted_id(&self) -> Option<String> {
+        let (list, i) = match self.view {
+            View::Search => (ListRef::Search, self.search.cursor.selected),
+            View::Songs => (ListRef::Songs, self.songs.cursor.selected),
+            View::Albums => (ListRef::Album, self.albums.open.as_ref()?.cursor.selected),
+            View::Playlists => (ListRef::Playlist, self.playlists.open.as_ref()?.cursor.selected),
+            View::Queue => return None,
+        };
+        self.list_song(list, i)?.catalog_id.clone()
     }
 
     /// Warms a stopped engine, at most once per [`WARM_RETRY`].
@@ -568,6 +592,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn prepare(&mut self) {
         if self.search.dirty {
             self.run_search();
+            if self.prefetch_highlight {
+                self.update_prefetch();
+            }
         }
     }
 
@@ -592,7 +619,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     // ---- input ----
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_inner(key);
+        // Decided after the key: a key that started playback has woken the engine itself, so a
+        // warm-up never precedes (or competes with) the user's choice.
         self.maybe_warm();
+        if self.prefetch_highlight {
+            self.update_prefetch();
+        }
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -1010,7 +1046,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             // A stopped engine would drop it; sent after the next Play instead.
             return;
         }
-        let ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
+        let mut ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
+        if self.prefetch_highlight {
+            if let Some(h) = self.highlighted_id() {
+                if !ids.contains(&h) && self.current_id() != Some(h.as_str()) {
+                    // Nothing playing: the highlighted song is what Enter will play, so it goes
+                    // first (the engine pre-builds the first one). Otherwise the queue's next
+                    // song stays first, for the gapless hand-over.
+                    if self.player.state == PlayState::Stopped {
+                        ids.insert(0, h);
+                    } else {
+                        ids.push(h);
+                    }
+                }
+            }
+        }
         if self.last_prefetch.as_ref() == Some(&ids) {
             return;
         }
@@ -2250,6 +2300,60 @@ mod tests {
         sent(&mut a);
         a.enable_auto_warm();
         assert_eq!(sent(&mut a), vec![warm(&current)]);
+    }
+
+    #[test]
+    fn enter_on_a_stopped_engine_sends_only_the_play_never_a_warm_up_first() {
+        let mut a = app(5);
+        a.enable_auto_warm();
+        sent(&mut a); // the launch warm-up
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        a.last_warm = None;
+        key(&mut a, KeyCode::Char('2'));
+        sent(&mut a); // switching views on a stopped engine warms it: fine, not a play
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        a.last_warm = None;
+        key(&mut a, KeyCode::Enter);
+        let cmds = sent(&mut a);
+        assert!(cmds.iter().any(|c| matches!(c, Command::Play { .. })), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !matches!(c, Command::Warm { .. })), "the user's choice is never preceded by a warm-up: {cmds:?}");
+    }
+
+    #[test]
+    fn the_song_under_the_cursor_is_prefetched_first_when_idle_and_after_the_queue_when_playing() {
+        let mut a = app(6);
+        a.on_engine_event(Event::Ready { startup_ms: 1 });
+        a.enable_highlight_prefetch();
+        key(&mut a, KeyCode::Esc); // leave the search box (focused at start)
+        key(&mut a, KeyCode::Char('2')); // songs view, cursor on song 000
+        assert_eq!(a.view(), View::Songs);
+        sent(&mut a);
+        key(&mut a, KeyCode::Down);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()] }]);
+        key(&mut a, KeyCode::Enter); // plays song 001; queue next: 002, 003
+        a.on_engine_event(Event::Playing { catalog_id: "c1".into(), position: 0.0, duration: 200.0, first_audio_ms: Some(10) });
+        sent(&mut a);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down); // cursor on song 004
+        let last = sent(&mut a).into_iter().filter(|c| matches!(c, Command::Prefetch { .. })).last();
+        assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()] }));
+    }
+
+    #[test]
+    fn an_unplayable_song_under_the_cursor_is_not_prefetched() {
+        let mut a = app_with(vec![song(0, true), song(1, false), song(2, true)]);
+        a.on_engine_event(Event::Ready { startup_ms: 1 });
+        a.enable_highlight_prefetch();
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char('2'));
+        assert_eq!(a.view(), View::Songs);
+        sent(&mut a);
+        key(&mut a, KeyCode::Down); // song 001: not playable
+        assert!(sent(&mut a).iter().all(|c| match c {
+            Command::Prefetch { catalog_ids } => !catalog_ids.iter().any(|id| id == "c1"),
+            _ => true,
+        }));
     }
 }
 
