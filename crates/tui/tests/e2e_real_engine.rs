@@ -64,6 +64,7 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     println!("engine up {} ms after launch ({songs} songs in the library)", up.as_millis());
 
     // Search like a person: type, look at the results for a moment, Enter.
+    press(&mut app, KeyCode::Char('/')); // into the search box
     for c in query.chars() {
         press(&mut app, KeyCode::Char(c));
     }
@@ -134,6 +135,7 @@ fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
 
     // A piece unlikely to be in a personal library.
     let query = "eine kleine nachtmusik allegro";
+    press(&mut app, KeyCode::Char('/')); // into the search box
     for c in query.chars() {
         press(&mut app, KeyCode::Char(c));
     }

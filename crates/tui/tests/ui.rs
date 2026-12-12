@@ -349,6 +349,7 @@ fn unplayable_songs_are_dimmed() {
 fn search_box_shows_the_caret_and_counts() {
     let mut app = new_app(FakeCatalog::demo(5000), View::Search);
     let mut term = terminal();
+    press(&mut app, KeyCode::Char('/')); // into the search box (the app starts on the lists)
     for c in "neon".chars() {
         press(&mut app, KeyCode::Char(c));
     }
@@ -455,6 +456,7 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     let mut term = terminal();
     draw(&mut term, &app);
     assert!(screen(&term)[1].contains("search your library and Apple Music"), "{}", screen(&term)[1]);
+    press(&mut app, KeyCode::Char('/'));
     for c in "neon".chars() {
         press(&mut app, KeyCode::Char(c));
     }

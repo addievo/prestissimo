@@ -257,6 +257,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // Largest plausible burst: a 200-character paste typed as keys, already queued.
         let text: String = "midnight river golden heart electric blue ".repeat(5).chars().take(200).collect();
+        key(&tx, KeyCode::Char('/')); // into the search box (the app starts on the lists)
         for c in text.chars() {
             key(&tx, KeyCode::Char(c));
         }
@@ -288,7 +289,7 @@ mod tests {
         app.resize(200, 60);
         let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
         // The box shows the results of an earlier query, "song 04": Song 004 is selected.
-        for c in "song 04".chars() {
+        for c in "/song 04".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         app.prepare();

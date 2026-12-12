@@ -513,7 +513,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
         app.switch_view(saved.view);
-        app.search.focused = app.view == View::Search;
+        // Starts on the lists, as the tab bar and the hint say: 1 to 5 switch views at once, and
+        // `/` starts a search.
+        app.search.focused = false;
         app
     }
 
@@ -1186,6 +1188,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C')) {
             self.quit();
             return;
+        }
+        // Alt+1 to Alt+5 switch views from anywhere, even while typing a search (where plain digits
+        // are text: "1999", "2 Chainz").
+        if alt && !ctrl {
+            if let KeyCode::Char(c @ '1'..='5') = key.code {
+                self.switch_view(View::ALL[(c as u8 - b'1') as usize]);
+                return;
+            }
         }
         if self.search_focused() && self.edit_query(key.code, ctrl, alt) {
             self.dirty = true;
@@ -2146,6 +2156,9 @@ mod tests {
         let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved::default()).with_seed(11);
         app.set_rows(10);
         app.engine_mut().take_sent();
+        // Into the search box, as a user starting a search does (the app starts on the lists).
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.prepare();
         app
     }
 
@@ -2214,8 +2227,36 @@ mod tests {
             Saved { volume: 0.3, view: View::Search },
         );
         assert_eq!(a.view(), View::Search);
-        assert!(a.search_focused());
+        assert!(!a.search_focused(), "starts on the lists: digits switch views, / starts a search");
         assert_eq!(a.engine_mut().take_sent(), vec![Command::SetVolume { volume: 0.3 }]);
+    }
+
+    #[test]
+    fn digits_switch_views_at_once_and_alt_digits_switch_even_while_typing() {
+        let mut a = App::new(FakeCatalog::new((0..30).map(|i| song(i, true)).collect()), RecordingEngine::default(), Saved::default());
+        a.set_rows(10);
+        // Straight after the start, as the tab bar says.
+        for (c, v) in [('2', View::Songs), ('3', View::Albums), ('4', View::Playlists), ('5', View::Queue), ('1', View::Search)] {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            a.prepare();
+            assert_eq!(a.view(), v, "{c}");
+        }
+        assert_eq!(a.search_query(), "", "no digit went into the search box");
+        // `/` starts a search; digits are text there.
+        a.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in "2 song".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        a.prepare();
+        assert_eq!(a.search_query(), "2 song");
+        // Alt+digit switches views from inside the box, and the query stays.
+        a.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        a.prepare();
+        assert_eq!(a.view(), View::Albums);
+        a.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        a.prepare();
+        assert_eq!(a.view(), View::Search);
+        assert_eq!(a.search_query(), "2 song");
     }
 
     #[test]

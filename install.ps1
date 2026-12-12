@@ -464,10 +464,12 @@ function Get-PrestissimoNextSteps {
     $lines.Add(('  {0,-35}{1}' -f 'prestissimo connect claude-code', 'let Claude Code control it (also: codex, claude-desktop)'))
     $lines.Add(('  {0,-35}{1}' -f 'prestissimo connect claude-web', 'use it from claude.ai, web and mobile (experimental)'))
     $lines.Add(('  {0,-35}{1}' -f 'prestissimo connect --list', 'see which AI clients are connected'))
-    $lines.Add('')
-    $lines.Add('Or, in this window, use the full path:')
-    if ($TokenOk) { $lines.Add("  & `"$am`"") }
-    else { $lines.Add("  & `"$am`" setup") }
+    if (-not $script:PrestissimoSameWindow) {
+        $lines.Add('')
+        $lines.Add('Or, in this window, use the full path:')
+        if ($TokenOk) { $lines.Add("  & `"$am`"") }
+        else { $lines.Add("  & `"$am`" setup") }
+    }
     return $lines.ToArray()
 }
 
