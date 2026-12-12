@@ -1,19 +1,26 @@
 //! `am-engine serve`: the long-running engine the TUI drives over stdin/stdout (am_protocol).
 //!
-//! One thread owns the playing track and answers commands; network work (stream lookup,
-//! license, first bytes) runs on worker threads, so a Play for a prefetched track starts with no
-//! network round trip at all. The process exits after `AM_ENGINE_IDLE_SECS` (default 60) with
-//! nothing playing, because Windows' PlayReady stack keeps a display-polling watchdog thread
-//! alive for as long as the process lives.
+//! One thread owns the tracks and answers commands. It sleeps on a single channel: commands,
+//! finished preparations and pipeline events all wake it at once, and its only timers are the
+//! 4 Hz position report while playing and the idle exit. Network work (stream lookup, license,
+//! first bytes) runs on worker threads, so a Play for a prefetched track needs no round trip.
+//!
+//! While a track plays, the next one (the first id of the last Prefetch) is built paused with
+//! preload, so skipping to it is just "start", and when a track ends the engine starts it at
+//! once without waiting for the TUI (near-gapless).
+//!
+//! The process exits after `AM_ENGINE_IDLE_SECS` (default 20) with nothing playing: Windows'
+//! PlayReady stack keeps a display-polling watchdog thread alive for as long as it lives.
 
 use crate::apple::Client;
 use crate::drm::Drm;
 use crate::meter;
-use crate::player::{prepare, Prepared, Track, TrackEvent};
-use am_protocol::{decode, encode, Command, Event};
+use crate::outbox::Outbox;
+use crate::player::{prepare, retire, Prepared, Track, TrackEvent, Waker};
+use am_protocol::{decode, Command, Event};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,11 +28,17 @@ use std::time::{Duration, Instant};
 /// Prepared tracks older than this are dropped (Apple asks for license renewal after ~13 min).
 const PREPARED_TTL: Duration = Duration::from_secs(600);
 const MAX_PREFETCH_WORKERS: usize = 3;
+const POSITION_EVERY: Duration = Duration::from_millis(250);
+const DEVICE_RECHECK: Duration = Duration::from_secs(2);
+/// A Play for the track the engine just advanced to by itself is the TUI's own auto-advance
+/// arriving late: it is not a restart.
+const AUTO_ADVANCE_GRACE: Duration = Duration::from_secs(3);
 
-fn emit(ev: &Event) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{}", encode(ev));
-    let _ = out.flush();
+enum Msg {
+    Cmd(Command),
+    Prepared(String, Result<Prepared>),
+    /// A track has engine events to poll.
+    Wake,
 }
 
 struct Pending {
@@ -35,176 +48,236 @@ struct Pending {
 
 pub fn serve() -> Result<()> {
     let t0 = Instant::now();
+    let out = Outbox::new(std::io::stdout());
     am_media::win::ensure_com();
     let client = Client::new()?;
     let drm = Arc::new(Drm::open()?);
-    emit(&Event::Ready { startup_ms: t0.elapsed().as_millis() as u64 });
+    out.emit(Event::Ready { startup_ms: t0.elapsed().as_millis() as u64 });
     let idle_limit = Duration::from_secs(
-        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60),
+        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
     );
 
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            // Some writers (PowerShell's redirected stdin) open with a UTF-8 byte-order mark.
-            let line = line.trim_start_matches('\u{feff}').trim();
-            if line.is_empty() {
-                continue;
-            }
-            match decode::<Command>(line) {
-                Ok(c) => {
-                    if cmd_tx.send(c).is_err() {
-                        return;
-                    }
+    let (tx, rx) = mpsc::channel::<Msg>();
+    {
+        let tx = tx.clone();
+        std::thread::Builder::new().name("stdin".into()).spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                // Some writers (PowerShell's redirected stdin) open with a UTF-8 byte-order mark.
+                let line = line.trim_start_matches('\u{feff}').trim();
+                if line.is_empty() {
+                    continue;
                 }
-                Err(e) => eprintln!("bad command line ({e}): {line}"),
+                match decode::<Command>(line) {
+                    Ok(c) => {
+                        if tx.send(Msg::Cmd(c)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => eprintln!("bad command line ({e}): {line}"),
+                }
             }
-        }
-        // The TUI went away: shut down.
-        let _ = cmd_tx.send(Command::Shutdown);
-    });
-
-    let (prep_tx, prep_rx) = mpsc::channel::<(String, f64, Result<Prepared>)>();
+            // The TUI went away: shut down.
+            let _ = tx.send(Msg::Cmd(Command::Shutdown));
+        })?;
+    }
+    let waker: Waker = {
+        let tx = std::sync::Mutex::new(tx.clone());
+        Arc::new(move || {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(Msg::Wake);
+            }
+        })
+    };
     let spawn_prepare = |id: String, position: f64| {
-        let (client, drm, tx) = (client.clone(), drm.clone(), prep_tx.clone());
+        let (client, drm, tx) = (client.clone(), drm.clone(), tx.clone());
         std::thread::spawn(move || {
             am_media::win::ensure_com();
             let r = prepare(&client, &drm, &id, position);
-            let _ = tx.send((id, position, r));
+            let _ = tx.send(Msg::Prepared(id, r));
         });
     };
 
     let mut track: Option<Track> = None;
+    // The next track, built paused with preload while `track` plays.
+    let mut next: Option<Track> = None;
     let mut prepared: HashMap<String, Prepared> = HashMap::new();
     let mut inflight: HashSet<String> = HashSet::new();
     let mut wanted: Vec<String> = Vec::new();
     let mut pending: Option<Pending> = None;
     let mut volume = 1.0f64;
     let mut last_active = Instant::now();
-    let mut last_position = Instant::now();
-    let mut last_device_check = Instant::now();
+    let mut next_position = Instant::now();
+    let mut last_device_check = Instant::now() - DEVICE_RECHECK;
     let mut announced_no_output = false;
     let mut play_asked = Instant::now();
+    let mut auto_advanced: Option<(String, Instant)> = None;
 
     loop {
+        // Sleep until a message, the next position report, a device re-check or the idle exit.
         let playing = track.as_ref().is_some_and(|t| t.is_playing());
-        let wait = if playing || pending.is_some() || !inflight.is_empty() { 50 } else { 500 };
-        let cmd = match cmd_rx.recv_timeout(Duration::from_millis(wait)) {
-            Ok(c) => Some(c),
+        let now = Instant::now();
+        let deadline = if playing {
+            next_position
+        } else if pending.is_some() {
+            last_device_check + DEVICE_RECHECK
+        } else {
+            last_active + idle_limit
+        };
+        let msg = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok(m) => Some(m),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::Cmd(Command::Shutdown)),
         };
 
-        if let Some(cmd) = cmd {
-            last_active = Instant::now();
-            match cmd {
-                Command::Play { catalog_id, position } => {
-                    track = None; // stop what was playing
-                    emit(&Event::Loading { catalog_id: catalog_id.clone() });
-                    let position = position.unwrap_or(0.0).max(0.0);
-                    if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
-                        inflight.insert(catalog_id.clone());
-                        spawn_prepare(catalog_id.clone(), position);
-                    }
-                    play_asked = Instant::now();
-                    pending = Some(Pending { catalog_id, position });
-                    announced_no_output = false;
-                }
-                Command::Pause => {
-                    if let Some(t) = track.as_mut() {
-                        match t.pause() {
-                            Ok(()) => emit(&Event::Paused { catalog_id: t.catalog_id.clone(), position: t.position() }),
-                            Err(e) => emit(&Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("pause: {e:#}") }),
+        match msg {
+            Some(Msg::Cmd(cmd)) => {
+                last_active = Instant::now();
+                match cmd {
+                    Command::Play { catalog_id, position } => {
+                        let position = position.unwrap_or(0.0).max(0.0);
+                        let just_advanced = auto_advanced
+                            .as_ref()
+                            .is_some_and(|(id, at)| id == &catalog_id && at.elapsed() < AUTO_ADVANCE_GRACE);
+                        let is_current = track.as_ref().is_some_and(|t| t.catalog_id == catalog_id);
+                        if just_advanced && is_current && position < 1.0 {
+                            // The TUI's auto-advance for the track we already started: keep it.
+                            auto_advanced = None;
+                        } else if next.as_ref().is_some_and(|n| n.catalog_id == catalog_id) && position < 1.0 {
+                            // Skipping to the pre-built next track: just start it.
+                            out.emit(Event::Loading { catalog_id: catalog_id.clone() });
+                            play_asked = Instant::now();
+                            // Start the new track first; the old one is silenced and torn down
+                            // off this thread (its shutdown can block for half a second).
+                            let old = track.take();
+                            if let Some(o) = &old {
+                                let _ = o.set_volume(0.0);
+                            }
+                            track = next.take();
+                            let resumed = track.as_mut().map_or(Ok(()), |t| t.resume());
+                            if let Some(o) = old {
+                                retire(o);
+                            }
+                            if let Err(e) = resumed {
+                                out.emit(Event::Error { catalog_id: Some(catalog_id), message: format!("{e:#}") });
+                                track = None;
+                            }
+                            pending = None;
+                        } else {
+                            if let Some(t) = track.take() {
+                                retire(t); // stop what was playing, without waiting for its teardown
+                            }
+                            out.emit(Event::Loading { catalog_id: catalog_id.clone() });
+                            play_asked = Instant::now();
+                            if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
+                                inflight.insert(catalog_id.clone());
+                                spawn_prepare(catalog_id.clone(), position);
+                            }
+                            pending = Some(Pending { catalog_id, position });
+                            announced_no_output = false;
+                            last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
                     }
-                }
-                Command::Resume => {
-                    if let Some(t) = track.as_mut() {
-                        if let Err(e) = t.resume() {
-                            emit(&Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("resume: {e:#}") });
+                    Command::Pause => {
+                        if let Some(t) = track.as_mut() {
+                            match t.pause() {
+                                Ok(()) => out.emit(Event::Paused { catalog_id: t.catalog_id.clone(), position: t.position() }),
+                                Err(e) => out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("pause: {e:#}") }),
+                            }
                         }
                     }
-                }
-                Command::Seek { position } => {
-                    if let Some(t) = track.as_ref() {
-                        if let Err(e) = t.seek(position) {
-                            emit(&Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("seek: {e:#}") });
+                    Command::Resume => {
+                        if let Some(t) = track.as_mut() {
+                            if let Err(e) = t.resume() {
+                                out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("resume: {e:#}") });
+                            }
                         }
                     }
-                }
-                Command::SetVolume { volume: v } => {
-                    volume = v.clamp(0.0, 1.0);
-                    if let Some(t) = track.as_ref() {
-                        let _ = t.set_volume(volume);
+                    Command::Seek { position } => {
+                        if let Some(t) = track.as_ref() {
+                            if let Err(e) = t.seek(position) {
+                                out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("seek: {e:#}") });
+                            }
+                        }
                     }
-                }
-                Command::Stop => {
-                    track = None;
-                    pending = None;
-                }
-                Command::Prefetch { catalog_ids } => {
-                    wanted = catalog_ids;
-                    prepared.retain(|id, _| wanted.contains(id) || pending.as_ref().is_some_and(|p| &p.catalog_id == id));
-                }
-                Command::Shutdown => {
-                    emit(&Event::Exiting { reason: "shutdown".into() });
-                    return Ok(());
-                }
-            }
-        }
-
-        // Prepared tracks coming back from workers.
-        while let Ok((id, _pos, r)) = prep_rx.try_recv() {
-            inflight.remove(&id);
-            match r {
-                Ok(p) => {
-                    eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
-                    if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
-                        emit(&Event::Prefetched { catalog_id: id.clone() });
+                    Command::SetVolume { volume: v } => {
+                        volume = v.clamp(0.0, 1.0);
+                        for t in track.iter().chain(next.iter()) {
+                            let _ = t.set_volume(volume);
+                        }
                     }
-                    prepared.insert(id, p);
-                }
-                Err(e) => {
-                    let is_pending = pending.as_ref().is_some_and(|q| q.catalog_id == id);
-                    if is_pending {
+                    Command::Stop => {
+                        if let Some(t) = track.take() {
+                            retire(t);
+                        }
                         pending = None;
-                        emit(&Event::Error { catalog_id: Some(id), message: format!("{e:#}") });
-                    } else {
-                        eprintln!("prefetch {id} failed: {e:#}");
+                    }
+                    Command::Prefetch { catalog_ids } => {
+                        wanted = catalog_ids;
+                        prepared.retain(|id, _| {
+                            wanted.contains(id) || pending.as_ref().is_some_and(|p| &p.catalog_id == id)
+                        });
+                        if next.as_ref().is_some_and(|n| wanted.first() != Some(&n.catalog_id)) {
+                            next = None; // the queue changed: the pre-built track is no longer next
+                        }
+                    }
+                    Command::Shutdown => {
+                        out.emit(Event::Exiting { reason: "shutdown".into() });
+                        drop((track, next));
+                        out.close(Duration::from_millis(500));
+                        return Ok(());
                     }
                 }
             }
+            Some(Msg::Prepared(id, r)) => {
+                inflight.remove(&id);
+                match r {
+                    Ok(p) => {
+                        eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
+                        if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
+                            out.emit(Event::Prefetched { catalog_id: id.clone() });
+                        }
+                        prepared.insert(id, p);
+                    }
+                    Err(e) => {
+                        if pending.as_ref().is_some_and(|q| q.catalog_id == id) {
+                            pending = None;
+                            out.emit(Event::Error { catalog_id: Some(id), message: format!("{e:#}") });
+                        } else {
+                            eprintln!("prefetch {id} failed: {e:#}");
+                        }
+                    }
+                }
+            }
+            Some(Msg::Wake) | None => {}
         }
 
         // Start a pending play once its track is prepared and there is somewhere to play it.
         if let Some(p) = pending.as_ref() {
-            if prepared.contains_key(&p.catalog_id) {
+            // A new Play backdates the check, so the first try is immediate; then every 2 s.
+            if prepared.contains_key(&p.catalog_id) && last_device_check.elapsed() >= DEVICE_RECHECK {
+                last_device_check = Instant::now();
                 if meter::output_available() {
                     let p = pending.take().expect("checked above");
                     let prep = prepared.remove(&p.catalog_id).expect("checked above");
-                    // A track prefetched from the start and played from later seeks on start.
-                    match Track::start(&client, &drm, prep, volume, p.position) {
+                    match Track::start(&client, &drm, prep, volume, p.position, true, Some(waker.clone())) {
                         Ok(t) => track = Some(t),
-                        Err(e) => emit(&Event::Error { catalog_id: Some(p.catalog_id), message: format!("{e:#}") }),
+                        Err(e) => out.emit(Event::Error { catalog_id: Some(p.catalog_id), message: format!("{e:#}") }),
                     }
                     last_active = Instant::now();
-                } else if !announced_no_output || last_device_check.elapsed() > Duration::from_secs(2) {
-                    if !announced_no_output {
-                        emit(&Event::NoOutputDevice);
-                        announced_no_output = true;
-                    }
-                    last_device_check = Instant::now();
+                } else if !announced_no_output {
+                    out.emit(Event::NoOutputDevice);
+                    announced_no_output = true;
                 }
             }
         }
 
-        // Track events and position.
+        // Pipeline events.
         let mut ended = false;
         if let Some(t) = track.as_mut() {
             for e in t.poll() {
                 match e {
-                    TrackEvent::Playing { first } => emit(&Event::Playing {
+                    TrackEvent::Playing { first } => out.emit(Event::Playing {
                         catalog_id: t.catalog_id.clone(),
                         position: t.position(),
                         duration: t.duration,
@@ -212,26 +285,52 @@ pub fn serve() -> Result<()> {
                     }),
                     TrackEvent::Paused => {}
                     TrackEvent::Ended => {
-                        emit(&Event::Ended { catalog_id: t.catalog_id.clone() });
+                        out.emit(Event::Ended { catalog_id: t.catalog_id.clone() });
                         ended = true;
                     }
                     TrackEvent::Waiting => eprintln!("{}: waiting for data", t.catalog_id),
                     TrackEvent::Error(m) => {
-                        emit(&Event::Error { catalog_id: Some(t.catalog_id.clone()), message: m });
+                        out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: m });
                         ended = true;
                     }
                 }
             }
-            if t.is_playing() {
-                last_active = Instant::now();
-                if last_position.elapsed() >= Duration::from_millis(250) {
-                    emit(&Event::Position { catalog_id: t.catalog_id.clone(), position: t.position(), duration: t.duration });
-                    last_position = Instant::now();
+        }
+        if let Some(n) = next.as_mut() {
+            for e in n.poll() {
+                if let TrackEvent::Error(m) = e {
+                    eprintln!("pre-built {} failed: {m}", n.catalog_id);
+                    next = None;
+                    break;
                 }
             }
         }
         if ended {
-            track = None;
+            if let Some(t) = track.take() {
+                retire(t);
+            }
+            // Near-gapless: start the pre-built next track now, without waiting for the TUI.
+            if next.as_ref().is_some_and(|n| wanted.first() == Some(&n.catalog_id)) {
+                track = next.take();
+                if let Some(t) = track.as_mut() {
+                    play_asked = Instant::now();
+                    auto_advanced = Some((t.catalog_id.clone(), Instant::now()));
+                    out.emit(Event::Loading { catalog_id: t.catalog_id.clone() });
+                    if let Err(e) = t.resume() {
+                        out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("{e:#}") });
+                        track = None;
+                    }
+                }
+            }
+        }
+
+        // Position, about four times a second while playing.
+        if let Some(t) = track.as_ref().filter(|t| t.is_playing()) {
+            last_active = Instant::now();
+            if Instant::now() >= next_position {
+                out.emit(Event::Position { catalog_id: t.catalog_id.clone(), position: t.position(), duration: t.duration });
+                next_position = Instant::now() + POSITION_EVERY;
+            }
         }
 
         // Keep the wanted set warm, a few at a time, and drop stale preparations.
@@ -240,16 +339,33 @@ pub fn serve() -> Result<()> {
             if inflight.len() >= MAX_PREFETCH_WORKERS {
                 break;
             }
-            if !prepared.contains_key(id) && !inflight.contains(id) && track.as_ref().is_none_or(|t| &t.catalog_id != id) {
+            let is_live = track.iter().chain(next.iter()).any(|t| &t.catalog_id == id);
+            if !prepared.contains_key(id) && !inflight.contains(id) && !is_live {
                 inflight.insert(id.clone());
                 spawn_prepare(id.clone(), 0.0);
             }
         }
 
+        // Pre-build the next track paused while one is playing.
+        if track.is_some() && next.is_none() {
+            if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id)) {
+                let not_current = track.as_ref().is_none_or(|t| &t.catalog_id != id);
+                if not_current {
+                    let prep = prepared.remove(id).expect("checked above");
+                    match Track::start(&client, &drm, prep, volume, 0.0, false, Some(waker.clone())) {
+                        Ok(n) => next = Some(n),
+                        Err(e) => eprintln!("pre-building {id} failed: {e:#}"),
+                    }
+                }
+            }
+        }
+
         // Nothing playing for a while: exit, so the PlayReady watchdog goes with us.
-        let busy = track.as_ref().is_some_and(|t| t.is_playing()) || pending.is_some() || !inflight.is_empty();
+        let busy = playing || pending.is_some() || !inflight.is_empty();
         if !busy && last_active.elapsed() >= idle_limit {
-            emit(&Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
+            out.emit(Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
+            drop((track, next));
+            out.close(Duration::from_millis(500));
             return Ok(());
         }
     }

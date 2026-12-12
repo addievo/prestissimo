@@ -9,6 +9,7 @@ use am_apple as apple;
 mod drm;
 mod hls;
 mod meter;
+mod outbox;
 mod player;
 mod serve;
 
@@ -26,6 +27,46 @@ fn main() -> Result<()> {
     let limit = flag(&mut args, "--seconds").and_then(|v| v.parse::<u64>().ok()).map(Duration::from_secs);
     if args.first().map(String::as_str) == Some("serve") {
         return serve::serve();
+    }
+    if args.first().map(String::as_str) == Some("diag-keysystem") {
+        // Diagnostic: CPU this process burns while idle after creating the PlayReady factory
+        // for one key system (Windows allows one key system per process).
+        let ks = args.get(1).cloned().unwrap_or_else(|| am_media::win::playready::RECOMMENDATION.into());
+        am_media::win::ensure_com();
+        let cpu = || {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let ms = |f: FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) / 10_000;
+            let (mut c, mut e, mut k, mut u) = Default::default();
+            // SAFETY: our own process pseudo-handle and out structs.
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.ok();
+            (ms(u), ms(k))
+        };
+        let idle = |label: &str| {
+            let (u0, k0) = cpu();
+            std::thread::sleep(Duration::from_secs(3));
+            let (u1, k1) = cpu();
+            println!("{ks:<46} {label:<22} user {:>4} ms  kernel {:>4} ms (per 3 s)", u1 - u0, k1 - k0);
+        };
+        idle("before factory");
+        let t = Instant::now();
+        let f = am_media::win::playready::factory(&ks);
+        println!("{ks:<46} factory {} in {} ms; AAC supported: {}", if f.is_ok() { "ok" } else { "FAILED" },
+            t.elapsed().as_millis(), am_media::win::playready::type_supported(&ks, "audio/mp4; codecs=\"mp4a.40.2\""));
+        if let Err(e) = &f {
+            println!("  error: {e}");
+            return Ok(());
+        }
+        idle("after factory");
+        idle("after factory (2)");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("search") {
+        // `am-engine search <terms>`: the first catalogue song, as "<id>\t<artist - title>".
+        let client = apple::Client::new()?;
+        let (id, label) = client.search_song(&args[1..].join(" "))?;
+        println!("{id}\t{label}");
+        return Ok(());
     }
     if args.first().map(String::as_str) == Some("devices") {
         for (name, desc, default) in meter::render_devices()? {

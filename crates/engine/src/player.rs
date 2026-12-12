@@ -21,6 +21,38 @@ use windows::Win32::Media::MediaFoundation::*;
 /// Segments per range request once playback has started (~1.2 MB, ~30 s of audio).
 const SEGMENTS_PER_FETCH: usize = 3;
 
+/// `AM_TRACE=1`: millisecond-stamped diagnostics on stderr (events, fetches, source queue).
+pub fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AM_TRACE").is_some())
+}
+pub fn trace_ms() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
+}
+macro_rules! trace {
+    ($($a:tt)*) => {
+        if tracing() {
+            eprintln!("[{:>6} ms] {}", trace_ms(), format!($($a)*));
+        }
+    };
+}
+
+fn event_name(e: i32) -> &'static str {
+    match e {
+        1 => "LOADSTART", 2 => "PROGRESS", 3 => "SUSPEND", 4 => "ABORT", 5 => "ERROR", 6 => "EMPTIED",
+        7 => "STALLED", 8 => "PLAY", 9 => "PAUSE", 10 => "LOADEDMETADATA", 11 => "LOADEDDATA",
+        12 => "WAITING", 13 => "PLAYING", 14 => "CANPLAY", 15 => "CANPLAYTHROUGH", 16 => "SEEKING",
+        17 => "SEEKED", 18 => "TIMEUPDATE", 19 => "ENDED", 20 => "RATECHANGE", 21 => "DURATIONCHANGE",
+        22 => "VOLUMECHANGE", 1000 => "FORMATCHANGE", 1001 => "PURGEQUEUEDEVENTS", 1002 => "TIMELINE_MARKER",
+        1003 => "BALANCECHANGE", 1004 => "DOWNLOADCOMPLETE", 1005 => "BUFFERINGSTARTED", 1006 => "BUFFERINGENDED",
+        1007 => "FRAMESTEPCOMPLETED", 1008 => "NOTIFYSTABLESTATE", 1009 => "FIRSTFRAMEREADY", 1010 => "TRACKSCHANGE",
+        1011 => "OPMINFO", 1012 => "RESOURCELOST", 1013 => "DELAYLOADEVENT_CHANGED", 1014 => "STREAMRENDERINGERROR",
+        1015 => "SUPPORTEDRATES_CHANGED", 1016 => "AUDIOENDPOINTCHANGE",
+        _ => "?",
+    }
+}
+
 /// Everything a track needs before its pipeline starts.
 pub struct Prepared {
     pub catalog_id: String,
@@ -101,6 +133,9 @@ pub enum TrackEvent {
     Error(String),
 }
 
+/// Called (from a Media Foundation thread) whenever a track has engine events to poll.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// A track playing (or paused) through the protected pipeline.
 pub struct Track {
     pub catalog_id: String,
@@ -108,15 +143,25 @@ pub struct Track {
     engine: IMFMediaEngineEx,
     events: mpsc::Receiver<(u32, usize, u32)>,
     _license: License,
-    _feed: protected_source::Feed,
+    pub(crate) _feed: protected_source::Feed,
     _streamer: JoinHandle<Result<()>>,
     started_audio: bool,
     playing: bool,
 }
 
 impl Track {
-    /// Builds the pipeline from a prepared track and starts playback at `position` seconds.
-    pub fn start(client: &Client, drm: &Drm, p: Prepared, volume: f64, position: f64) -> Result<Track> {
+    /// Builds the pipeline from a prepared track at `position` seconds. With `autoplay` it starts
+    /// playing; without, it preloads paused (the next track, ready to start on [`Track::resume`]).
+    /// `wake` is called whenever engine events arrive, for an event-driven caller.
+    pub fn start(
+        client: &Client,
+        drm: &Drm,
+        p: Prepared,
+        volume: f64,
+        position: f64,
+        autoplay: bool,
+        wake: Option<Waker>,
+    ) -> Result<Track> {
         let mut reader = SampleReader::new();
         let mut outs = reader.push(&p.init);
         outs.extend(reader.push(&p.first));
@@ -131,15 +176,33 @@ impl Track {
         let trust = Arc::new(protected_source::Trust::new(drm.cdm.clone()));
         let spec = protected_source::StreamSpec { media_type, protected: track.encryption.is_some() };
         let (source, feed) = protected_source::create(vec![spec], trust).context("protected source")?;
+        let mut first_n = 0;
         for o in outs {
             if let Output::Sample(id, s) = o {
                 if id == track.id {
                     feed.push(0, s);
+                    first_n += 1;
                 }
             }
         }
+        trace!(
+            "source created: {first_n} samples from the first segment ({} KB init, {} KB segment); codec {:?}, {} Hz, {} ch",
+            p.init.len() / 1024, p.first.len() / 1024, track.codec, track.sample_rate, track.channels
+        );
 
-        let (etx, events) = mpsc::channel();
+        // Engine events go through a forwarder that also wakes the caller.
+        let (etx, engine_events) = mpsc::channel::<(u32, usize, u32)>();
+        let (ftx, events) = mpsc::channel();
+        std::thread::Builder::new().name("engine-events".into()).spawn(move || {
+            for e in engine_events {
+                if ftx.send(e).is_err() {
+                    return;
+                }
+                if let Some(w) = &wake {
+                    w();
+                }
+            }
+        })?;
         let extension = protected_source::extension(source);
         let engine = playready::protected_engine(&drm.cdm, etx, Some(&extension), None).context("protected media engine")?;
         // SAFETY: plain calls on the engine we just created.
@@ -149,8 +212,13 @@ impl Track {
             if position > 0.0 {
                 engine.SetCurrentTime(position)?;
             }
-            engine.Play()?;
+            if autoplay {
+                engine.Play()?;
+            } else {
+                engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
+            }
         }
+        trace!("{} engine created ({}); queue: {}", p.catalog_id, if autoplay { "playing" } else { "preloading paused" }, feed.describe());
 
         // The rest of the file, from the segment after the first one we have.
         let streamer = {
@@ -159,14 +227,18 @@ impl Track {
             std::thread::spawn(move || -> Result<()> {
                 while i < pl.segments.len() {
                     let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
+                    trace!("fetch segments {i}..={last} begins");
                     let bytes = client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1)?;
+                    let mut n = 0;
                     for o in reader.push(&bytes) {
                         if let Output::Sample(id, s) = o {
                             if id == track_id {
                                 feed.push(0, s);
+                                n += 1;
                             }
                         }
                     }
+                    trace!("fetch segments {i}..={last} done: {} KB, {n} samples pushed", bytes.len() / 1024);
                     i = last + 1;
                 }
                 feed.end(0);
@@ -183,14 +255,15 @@ impl Track {
             _feed: feed,
             _streamer: streamer,
             started_audio: false,
-            playing: true,
+            playing: autoplay,
         })
     }
 
     /// Engine events since the last call, without blocking.
     pub fn poll(&mut self) -> Vec<TrackEvent> {
         let mut out = Vec::new();
-        while let Ok((e, _, _)) = self.events.try_recv() {
+        while let Ok((e, p1, p2)) = self.events.try_recv() {
+            trace!("{} event {} ({e}) {p1:#x} {p2:#x}; queue: {}", self.catalog_id, event_name(e as i32), self._feed.describe());
             let e = MF_MEDIA_ENGINE_EVENT(e as i32);
             if e == MF_MEDIA_ENGINE_EVENT_PLAYING {
                 self.playing = true;
@@ -266,11 +339,19 @@ pub fn play_once(client: &Client, drm: &Drm, catalog_id: &str, volume: f64, limi
     let t0 = Instant::now();
     let p = prepare(client, drm, catalog_id, 0.0)?;
     eprintln!("  prepared: lookup {} ms, license {} ms, first bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
-    let mut track = Track::start(client, drm, p, volume, 0.0)?;
+    let mut track = Track::start(client, drm, p, volume, 0.0, true, None)?;
     eprintln!("  pipeline built at {} ms", t0.elapsed().as_millis());
     let meter = crate::meter::Meter::open().ok();
     let (mut peak, mut last_report, started) = (0f32, Instant::now(), Instant::now());
+    let mut last_desc = String::new();
     loop {
+        if tracing() {
+            let d = track._feed.describe();
+            if d != last_desc {
+                trace!("queue: {d}  (clock {:.3} s)", track.position());
+                last_desc = d;
+            }
+        }
         for e in track.poll() {
             match e {
                 TrackEvent::Playing { first: true } => eprintln!("  first audio at {} ms", t0.elapsed().as_millis()),
@@ -291,6 +372,33 @@ pub fn play_once(client: &Client, drm: &Drm, catalog_id: &str, volume: f64, limi
         if limit.is_some_and(|l| started.elapsed() >= l) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(if tracing() { 10 } else { 50 }));
     }
+}
+
+/// Tears a track down on a thread of its own. Shutting a protected Media Engine down sometimes
+/// blocks for about half a second (measured: 24 ms or ~540 ms), which must never delay the next
+/// track. The track is silenced first, so nothing overlaps audibly.
+pub fn retire(track: Track) {
+    let _ = track.set_volume(0.0);
+    struct Retiring(Track);
+    // SAFETY: the Media Engine and the PlayReady session are free-threaded Media Foundation
+    // objects; the retiring thread joins the multithreaded apartment before releasing them.
+    unsafe impl Send for Retiring {}
+    impl Retiring {
+        // A by-value method makes the closure capture the whole (Send) wrapper: destructuring
+        // inside the closure would capture just the field (Rust 2021 disjoint captures).
+        fn into_inner(self) -> Track {
+            self.0
+        }
+    }
+    let retiring = Retiring(track);
+    let _ = std::thread::Builder::new().name("retire".into()).spawn(move || {
+        am_media::win::ensure_com();
+        let t = retiring.into_inner();
+        let started = Instant::now();
+        let id = t.catalog_id.clone();
+        drop(t);
+        trace!("{id} retired in {} ms (off the main thread)", started.elapsed().as_millis());
+    });
 }
