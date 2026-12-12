@@ -144,10 +144,24 @@ impl Library {
     }
 
     /// Opens an existing library for reading only, for another process sharing the player's
-    /// database (am-mcp). Unlike [`Library::open`] it never creates the file, never rebuilds a
-    /// schema of another version and never moves a damaged file aside: each of those is an error
-    /// here, and the file is left exactly as it was. Reads see the player's last committed sync
-    /// (WAL), and neither side blocks the other.
+    /// database (am-mcp). Unlike [`Library::open`] it never creates the database, never rebuilds
+    /// a schema of another version and never moves a damaged file aside: each of those is an
+    /// error here, and the contents of the database file are never changed. Reads see the
+    /// player's last committed sync (WAL).
+    ///
+    /// It is still a connection to a WAL database, with what SQLite does for every connection:
+    /// it creates `<name>-wal` and `<name>-shm` when they are missing, and it may rebuild the
+    /// WAL index after an unclean exit (holding the WAL write lock meanwhile, so a sync waits
+    /// that long). Closing last, it leaves both files behind: an empty WAL stays empty (the
+    /// player's next clean close removes them), and a WAL with frames in it stays whole, since
+    /// this connection cannot copy them into the database (so, until the player next runs, every
+    /// open that finds no other connection rebuilds the index from it again: about 20 ms for a
+    /// full 50,000-song WAL, tests/read_only.rs). On Windows, while it is open, the
+    /// database and those files cannot be renamed or deleted, so [`Library::open`] cannot move
+    /// a damaged file aside meanwhile: do not keep it open longer than needed. A read in
+    /// progress holds the player's post-sync checkpoint back, a bounded time (`sync.rs`); an
+    /// open connection between reads holds nothing back. A connection used for more than one
+    /// read should read through [`Library::read_checked`].
     pub fn open_read_only(path: &Path) -> Result<Library> {
         use rusqlite::OpenFlags;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -168,6 +182,45 @@ impl Library {
         }
         rank::register(&conn)?;
         Ok(Library { conn })
+    }
+
+    /// Runs `f` on one consistent snapshot of the database, after checking inside that snapshot
+    /// that the file still has the schema version this build reads: on another version `f` does
+    /// not run and the error says so. For a read-only connection used again after its open: the
+    /// player (a newer build, say) may have rebuilt the tables since, and a check made outside
+    /// the snapshot could pass just before a rebuild. The check costs microseconds.
+    ///
+    /// `f` must only read and must not call this again (it runs inside a read transaction). The
+    /// snapshot holds the player's post-sync checkpoint back while `f` runs, so keep `f` short.
+    /// After an error the caller should let the connection go rather than trust it again.
+    pub fn read_checked<T>(&self, f: impl FnOnce(&Library) -> Result<T>) -> Result<T> {
+        // Deferred: the snapshot starts at the version read below and lasts until the end.
+        self.conn.execute_batch("BEGIN").context("starting a library read")?;
+        let result = self.current_version().and_then(|version| {
+            if version != schema::VERSION {
+                let path = self.conn.path().unwrap_or("the library");
+                anyhow::bail!(
+                    "the library at {path} now has schema version {version}, this build reads \
+                     version {}; open the amtui player once to rebuild it",
+                    schema::VERSION
+                );
+            }
+            f(self)
+        });
+        // Nothing to commit on a read: this only ends the snapshot (an error may have ended it
+        // already). A snapshot that could not be ended would hold checkpoints back: an error.
+        if !self.conn.is_autocommit() {
+            let ended = self.conn.execute_batch("ROLLBACK").context("ending a library read");
+            if let (Ok(_), Err(e)) = (&result, ended) {
+                return Err(e);
+            }
+        }
+        result
+    }
+
+    /// `PRAGMA user_version` as stored in the file now.
+    fn current_version(&self) -> Result<i64> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
     fn open_file(path: &Path) -> Result<Library> {

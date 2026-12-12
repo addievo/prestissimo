@@ -13,14 +13,26 @@
 //! song, a new state, or a position jump. While the status says playing, the overlay moves the
 //! position along by itself. Between changes the thread sleeps in `GetMessageW`: no polling, and
 //! no CPU while idle.
+//!
+//! The loops hold them as [`LazyMediaKeys`], which start them with the first song rather than at
+//! launch: Windows may send the keyboard's play/pause key to any registered media session, and
+//! an amtui session with nothing in it (the TUI before its first song, or the headless player
+//! am-mcp starts to answer a player request such as what is playing or the queue) must not take
+//! that key from the app the user paused.
+//!
+//! Two failures are possible. The window cannot be created: [`start`] returns the error. SMTC
+//! does not come up on the thread afterwards ([`start`] has returned by then, so the first song
+//! never waits for SMTC): the thread hands the reason on. [`LazyMediaKeys::on`] (the TUI) shows
+//! either on the status line; [`LazyMediaKeys::logging`] (`am --headless`, which has none) logs
+//! either.
 
-use crate::inbox::Notifier;
+use crate::inbox::{Notifier, Update};
 use am_protocol::control::{NowPlaying, SongInfo};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A position further than this (seconds) from where the overlay has it (moved along in real
 /// time while playing) is a jump, a seek say, and is forwarded.
@@ -28,6 +40,11 @@ pub const POSITION_JUMP: f64 = 2.0;
 /// Durations closer than this (seconds) are the same: the engine's figure differs from the
 /// catalogue's by a fraction of a second.
 pub const DURATION_SLACK: f64 = 1.0;
+/// How long dropping [`MediaKeys`] waits for its thread to leave the overlay and close its window
+/// (normally about a millisecond). A thread stuck in a Windows call is left to the end of the
+/// process instead of hanging the player after the terminal is restored, or keeping a headless
+/// player (and its control pipe) alive.
+pub const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// The playback status the overlay shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,9 +171,23 @@ struct Shared {
     resync: AtomicBool,
     /// Changes the overlay took (for tests and diagnostics).
     applied: AtomicU64,
+    /// For tests: SMTC "fails to come up" with this reason, before anything registers with it.
+    #[cfg(test)]
+    fail_overlay: Option<String>,
 }
 
 impl Shared {
+    /// Why SMTC must fail to come up (tests only); None: bring it up.
+    #[cfg(test)]
+    fn overlay_fails(&self) -> Option<String> {
+        self.fail_overlay.clone()
+    }
+
+    #[cfg(not(test))]
+    fn overlay_fails(&self) -> Option<String> {
+        None
+    }
+
     /// Posts `msg` to the window; false when there is no window or its queue refused it.
     fn post(&self, msg: u32) -> bool {
         // Held while posting: the thread cannot let the window go meanwhile.
@@ -173,21 +204,49 @@ pub struct MediaKeys {
     tx: Sender<Option<Shown>>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// Disconnected once the thread has ended (its sender drops with the thread).
+    done: Mutex<Receiver<()>>,
 }
 
+/// Where the thread sends why SMTC did not come up (called at most once, on that thread).
+type Report = Box<dyn FnOnce(String) + Send>;
+
 /// Starts the media keys thread: presses arrive through `notifier` as
-/// [`Update::MediaKey`](crate::inbox::Update::MediaKey). Returns once the window exists (about a
-/// millisecond); SMTC comes up on the thread right after, and should it fail, the reason arrives
+/// [`Update::MediaKey`](crate::inbox::Update::MediaKey). Returns once the window exists (a few
+/// milliseconds: about 5 ms measured for a process's first window); SMTC comes up on the thread
+/// right after, and should it fail, the reason arrives
 /// as an [`Update::Status`](crate::inbox::Update::Status) message (media keys then do nothing,
-/// and [`MediaKeys::update`] costs next to nothing).
+/// and [`MediaKeys::update`] costs next to nothing). The UI loops start them through
+/// [`LazyMediaKeys`], with the first song.
 pub fn start(notifier: Notifier) -> anyhow::Result<MediaKeys> {
+    let report = status_report(notifier.clone());
+    start_in(notifier, report, Shared::default())
+}
+
+/// What [`start`] does with the reason: the status line.
+fn status_report(notifier: Notifier) -> Report {
+    Box::new(move |why| notifier.send(Update::Status(format!("Media keys are unavailable: {why}"))))
+}
+
+fn start_in(notifier: Notifier, report: Report, shared: Shared) -> anyhow::Result<MediaKeys> {
     let (tx, rx) = mpsc::channel();
-    let shared = Arc::new(Shared::default());
-    let thread = platform::spawn(notifier, rx, shared.clone())?;
-    Ok(MediaKeys { dedup: Mutex::default(), tx, shared, thread: Some(thread) })
+    let (done_tx, done) = mpsc::channel();
+    let shared = Arc::new(shared);
+    let thread = platform::spawn(notifier, rx, shared.clone(), done_tx, report)?;
+    Ok(MediaKeys { dedup: Mutex::default(), tx, shared, thread: Some(thread), done: Mutex::new(done) })
 }
 
 impl MediaKeys {
+    /// Media keys without a thread or a window, for tests of the loops: what
+    /// [`update`](MediaKeys::update) forwards stays in the returned channel.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (MediaKeys, Receiver<Option<Shown>>) {
+        let (tx, rx) = mpsc::channel();
+        let (_, done) = mpsc::channel();
+        let keys = MediaKeys { dedup: Mutex::default(), tx, shared: Arc::new(Shared::default()), thread: None, done: Mutex::new(done) };
+        (keys, rx)
+    }
+
     /// Tells the overlay what is playing (None: nothing). Cheap enough for every pass of the UI
     /// loop: it forwards only real changes (see [`Dedup`]), and a burst of them costs one
     /// wake-up of the window thread.
@@ -220,20 +279,114 @@ impl Drop for MediaKeys {
         let Some(thread) = self.thread.take() else { return };
         // WM_QUIT ends the thread's message loop; it then leaves the overlay and closes its window.
         let told = self.shared.post(platform::WM_QUIT);
-        // A thread that could not be told cannot be waited for (quitting would hang), unless it
-        // is ending by itself already (its window is gone).
+        // A thread that could not be told is not waited for (it would never end), unless it is
+        // ending by itself already (its window is gone); and none is waited for longer than
+        // STOP_WAIT. A thread not joined is detached when its handle drops here, and the end of
+        // the process ends it.
         if told || lock(&self.shared.window).is_none() {
-            let _ = thread.join();
+            let done = self.done.get_mut().unwrap_or_else(|e| e.into_inner());
+            if let Err(RecvTimeoutError::Disconnected) = done.recv_timeout(STOP_WAIT) {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// [`MediaKeys`] that start the first time something is in the player (a song loading, playing,
+/// paused or stopped: [`App::now_playing`](crate::App::now_playing) is Some), not before: until
+/// then amtui registers no media session that could take the play/pause key from another app
+/// (see the module docs). Once started they stay up until dropped.
+pub struct LazyMediaKeys {
+    state: Lazy,
+}
+
+enum Lazy {
+    /// Not needed yet: how to start them.
+    Waiting(Box<dyn FnOnce() -> anyhow::Result<MediaKeys>>),
+    Running(MediaKeys),
+    /// Starting failed: not tried again.
+    Off,
+}
+
+impl std::fmt::Debug for LazyMediaKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.state {
+            Lazy::Waiting(_) => f.write_str("LazyMediaKeys(waiting)"),
+            Lazy::Running(keys) => f.debug_tuple("LazyMediaKeys").field(keys).finish(),
+            Lazy::Off => f.write_str("LazyMediaKeys(off)"),
+        }
+    }
+}
+
+impl LazyMediaKeys {
+    /// Media keys that `start` starts when they are first needed.
+    pub fn new(start: impl FnOnce() -> anyhow::Result<MediaKeys> + 'static) -> LazyMediaKeys {
+        LazyMediaKeys { state: Lazy::Waiting(Box::new(start)) }
+    }
+
+    /// Media keys whose presses arrive through `notifier` ([`start`]), started when first needed.
+    /// A failed start comes back from [`update`](LazyMediaKeys::update); SMTC failing to come up
+    /// afterwards arrives as a status message.
+    pub fn on(notifier: Notifier) -> LazyMediaKeys {
+        LazyMediaKeys::new(move || start(notifier))
+    }
+
+    /// [`on`](LazyMediaKeys::on) for a player with no status line (`am --headless`): `log` gets
+    /// one line for either failure, a failed start or SMTC not coming up on the thread
+    /// afterwards, and the status line gets nothing.
+    pub fn logging(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static) -> LazyMediaKeys {
+        LazyMediaKeys::logging_in(notifier, log, Shared::default)
+    }
+
+    fn logging_in(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static, shared: fn() -> Shared) -> LazyMediaKeys {
+        LazyMediaKeys::new(move || {
+            let report = {
+                let log = log.clone();
+                move |why: String| log(&format!("media keys are off: SMTC did not come up: {why}"))
+            };
+            start_in(notifier, Box::new(report), shared()).inspect_err(|e| log(&format!("media keys are off: {e:#}")))
+        })
+    }
+
+    /// [`MediaKeys::update`], for every pass of a UI loop. While nothing is in the player and
+    /// nothing has been, it does nothing at all (no thread, no window, no media session); the
+    /// first time something is, it starts the media keys and shows it. Returns why starting
+    /// failed, once: the media keys then stay off.
+    pub fn update(&mut self, now: Option<&NowPlaying>) -> Option<anyhow::Error> {
+        match &self.state {
+            Lazy::Running(keys) => {
+                keys.update(now);
+                return None;
+            }
+            Lazy::Waiting(_) if now.is_some() => {}
+            Lazy::Waiting(_) | Lazy::Off => return None,
+        }
+        let Lazy::Waiting(start) = std::mem::replace(&mut self.state, Lazy::Off) else { return None };
+        match start() {
+            Ok(keys) => {
+                keys.update(now);
+                self.state = Lazy::Running(keys);
+                None
+            }
+            Err(e) => Some(e),
+        }
+    }
+
+    /// The media keys once started; None before the first song and after a failed start.
+    pub fn running(&self) -> Option<&MediaKeys> {
+        match &self.state {
+            Lazy::Running(keys) => Some(keys),
+            Lazy::Waiting(_) | Lazy::Off => None,
         }
     }
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::{lock, Shared, Shown, Status};
+    use super::{lock, Report, Shared, Shown, Status};
     use crate::inbox::{MediaKey, Notifier, Update};
     use std::sync::atomic::Ordering;
-    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use windows::core::{w, HSTRING};
@@ -257,9 +410,20 @@ mod platform {
         unsafe { PostMessageW(Some(HWND(window as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 
-    pub(super) fn spawn(notifier: Notifier, rx: Receiver<Option<Shown>>, shared: Arc<Shared>) -> anyhow::Result<JoinHandle<()>> {
+    /// `done` is dropped when the thread ends, however it ends. `report` gets why SMTC did not
+    /// come up, should it not.
+    pub(super) fn spawn(
+        notifier: Notifier,
+        rx: Receiver<Option<Shown>>,
+        shared: Arc<Shared>,
+        done: Sender<()>,
+        report: Report,
+    ) -> anyhow::Result<JoinHandle<()>> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new().name("media-keys".into()).spawn(move || run(notifier, rx, &shared, ready_tx))?;
+        let thread = std::thread::Builder::new().name("media-keys".into()).spawn(move || {
+            let _done = done;
+            run(notifier, rx, &shared, ready_tx, report)
+        })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(thread),
             Ok(Err(e)) => {
@@ -273,7 +437,7 @@ mod platform {
         }
     }
 
-    fn run(notifier: Notifier, rx: Receiver<Option<Shown>>, shared: &Shared, ready: SyncSender<Result<(), String>>) {
+    fn run(notifier: Notifier, rx: Receiver<Option<Shown>>, shared: &Shared, ready: SyncSender<Result<(), String>>, report: Report) {
         // A multithreaded apartment: SMTC calls the button handler on a thread of its choosing,
         // and nothing here needs a single-threaded one.
         let com = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
@@ -282,11 +446,16 @@ mod platform {
                 *lock(&shared.window) = Some(hwnd.0 as isize);
                 let _ = ready.send(Ok(()));
                 drop(ready);
-                match Overlay::new(hwnd, notifier.clone()) {
+                let overlay = match shared.overlay_fails() {
+                    Some(why) => Err(why),
+                    None => Overlay::new(hwnd, notifier).map_err(|e| e.to_string()),
+                };
+                match overlay {
                     // The overlay is left (and the handler removed) when it drops, at the end of
                     // this arm: before the window goes.
                     Ok(mut overlay) => pump(&mut overlay, &rx, shared),
-                    Err(e) => notifier.send(Update::Status(format!("Media keys are unavailable: {e}"))),
+                    // To the status line, or to the headless player's log (see super::start).
+                    Err(why) => report(why),
                 }
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
@@ -443,9 +612,9 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::{Shared, Shown};
+    use super::{Report, Shared, Shown};
     use crate::inbox::Notifier;
-    use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::Arc;
     use std::thread::JoinHandle;
 
@@ -456,7 +625,13 @@ mod platform {
         false
     }
 
-    pub(super) fn spawn(_notifier: Notifier, _rx: Receiver<Option<Shown>>, _shared: Arc<Shared>) -> anyhow::Result<JoinHandle<()>> {
+    pub(super) fn spawn(
+        _notifier: Notifier,
+        _rx: Receiver<Option<Shown>>,
+        _shared: Arc<Shared>,
+        _done: Sender<()>,
+        _report: Report,
+    ) -> anyhow::Result<JoinHandle<()>> {
         anyhow::bail!("media keys need Windows")
     }
 }
@@ -464,8 +639,6 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::Receiver;
-    use std::time::Duration;
 
     fn song(i: usize) -> SongInfo {
         SongInfo {
@@ -604,10 +777,80 @@ mod tests {
         assert!(took < Duration::from_millis(250), "50,000 updates took {took:?}");
     }
 
-    /// A [`MediaKeys`] without a thread or window: what `update` forwards stays in the channel.
     fn detached() -> (MediaKeys, Receiver<Option<Shown>>) {
-        let (tx, rx) = mpsc::channel();
-        (MediaKeys { dedup: Mutex::default(), tx, shared: Arc::new(Shared::default()), thread: None }, rx)
+        MediaKeys::detached()
+    }
+
+    /// [`MediaKeys`] whose thread is `body` (given the sender that marks its end) and that has
+    /// no window, like a thread whose window is gone: dropping them waits for the thread.
+    fn with_thread(body: impl FnOnce(Sender<()>) + Send + 'static) -> MediaKeys {
+        let (tx, _) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let thread = std::thread::spawn(move || body(done_tx));
+        MediaKeys { dedup: Mutex::default(), tx, shared: Arc::new(Shared::default()), thread: Some(thread), done: Mutex::new(done) }
+    }
+
+    #[test]
+    fn dropping_waits_for_the_thread_at_most_stop_wait() {
+        // A thread that ends at once (as the real one does on WM_QUIT) is joined at once.
+        let ended = Arc::new(AtomicBool::new(false));
+        let keys = {
+            let ended = ended.clone();
+            with_thread(move |_done| ended.store(true, Ordering::Release))
+        };
+        let t = Instant::now();
+        drop(keys);
+        let quick = t.elapsed();
+        assert!(ended.load(Ordering::Acquire), "joined: the thread has finished");
+        assert!(quick < Duration::from_millis(250), "drop took {quick:?}");
+        // A thread stuck in a Windows call: dropping gives up after STOP_WAIT and leaves it.
+        let (release, stuck) = mpsc::channel::<()>();
+        let keys = with_thread(move |_done| {
+            let _ = stuck.recv();
+        });
+        let t = Instant::now();
+        drop(keys);
+        let waited = t.elapsed();
+        let _ = release.send(()); // lets the detached thread end
+        assert!(waited >= STOP_WAIT && waited < STOP_WAIT + Duration::from_millis(250), "drop took {waited:?}");
+    }
+
+    #[test]
+    fn lazy_media_keys_start_with_the_first_song_and_report_a_failed_start_once() {
+        let starts = Arc::new(AtomicU64::new(0));
+        let (keys, rx) = detached();
+        let mut lazy = {
+            let starts = starts.clone();
+            LazyMediaKeys::new(move || {
+                starts.fetch_add(1, Ordering::Relaxed);
+                Ok(keys)
+            })
+        };
+        // Largest plausible idle stretch: 50,000 loop passes with nothing in the player.
+        let t = Instant::now();
+        for _ in 0..50_000 {
+            assert!(lazy.update(None).is_none());
+        }
+        let idle = t.elapsed();
+        assert_eq!(starts.load(Ordering::Relaxed), 0, "nothing playing: no media session");
+        assert!(lazy.running().is_none());
+        assert!(idle < Duration::from_millis(50), "50,000 idle passes took {idle:?}");
+        let now = np(&song(1), "loading", 0.0);
+        assert!(lazy.update(Some(&now)).is_none());
+        assert_eq!(starts.load(Ordering::Relaxed), 1, "started by the first song");
+        assert!(lazy.running().is_some());
+        assert_eq!(rx.try_iter().map(|s| s.map(|s| s.title)).collect::<Vec<_>>(), [Some("Song 1".to_string())], "and shown in the same call");
+        lazy.update(Some(&now));
+        lazy.update(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [None], "then every change, as MediaKeys::update");
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+        let mut failing = LazyMediaKeys::new(|| Err(anyhow::anyhow!("no window today")));
+        assert!(failing.update(None).is_none(), "not tried while nothing plays");
+        let err = failing.update(Some(&now)).expect("the first song tries, and says why it failed");
+        assert!(format!("{err:#}").contains("no window today"), "{err:#}");
+        assert!(failing.update(Some(&now)).is_none(), "reported once, not retried");
+        assert!(failing.running().is_none());
     }
 
     #[test]
@@ -660,6 +903,65 @@ mod tests {
         keys.update(Some(&now));
         assert!(!keys.shared.resync.load(Ordering::Acquire));
         assert_eq!(rx.try_iter().count(), 1);
+    }
+
+    /// The real thread and its (hidden) window, with SMTC failing to come up before anything
+    /// registers with it: no media session, nothing shown.
+    #[cfg(windows)]
+    fn smtc_fails() -> Shared {
+        Shared { fail_overlay: Some("SMTC is not there today".into()), ..Shared::default() }
+    }
+
+    /// [`LazyMediaKeys::logging`], as `am --headless` starts them: the failure goes to its log
+    /// (here a channel standing for headless.log), and nothing to the status line nobody reads.
+    #[cfg(windows)]
+    #[test]
+    fn smtc_failing_after_start_reaches_the_headless_log_once() {
+        let (n, inbox) = crate::inbox::inbox();
+        let (log, logged) = mpsc::channel::<String>();
+        let log = move |line: &str| {
+            let _ = log.send(line.to_string());
+        };
+        let mut lazy = LazyMediaKeys::logging_in(n, log, smtc_fails);
+        let t = Instant::now();
+        assert!(lazy.update(Some(&np(&song(1), "paused", 0.0))).is_none(), "the window came up: start itself succeeded");
+        let started = t.elapsed();
+        assert!(lazy.running().is_some());
+        let line = logged.recv_timeout(Duration::from_secs(5)).expect("the SMTC failure reaches the log");
+        assert_eq!(line, "media keys are off: SMTC did not come up: SMTC is not there today");
+        // Largest plausible run after that: 50,000 loop passes, every one a change, each costing
+        // next to nothing with the thread gone, and none reported again.
+        let t = Instant::now();
+        for k in 0..50_000usize {
+            lazy.update(Some(&np(&song(k / 2), if k % 2 == 0 { "playing" } else { "paused" }, 0.0)));
+        }
+        let passes = t.elapsed();
+        let t = Instant::now();
+        drop(lazy);
+        let dropped = t.elapsed();
+        assert_eq!(logged.try_iter().collect::<Vec<_>>(), Vec::<String>::new(), "reported once");
+        assert!(inbox.try_recv().is_none(), "nothing for a status line nobody reads");
+        eprintln!("start {started:?}, 50,000 passes {passes:?}, drop {dropped:?}");
+        assert!(started < Duration::from_millis(250), "start took {started:?}");
+        assert!(passes < Duration::from_millis(250), "50,000 passes took {passes:?}");
+        assert!(dropped < Duration::from_millis(250), "drop took {dropped:?}");
+    }
+
+    /// [`start`] (the TUI): the reason goes to the status line instead.
+    #[cfg(windows)]
+    #[test]
+    fn smtc_failing_after_start_shows_on_the_status_line_through_start() {
+        let (n, inbox) = crate::inbox::inbox();
+        let keys = start_in(n.clone(), status_report(n), smtc_fails()).expect("the window came up");
+        // Waits for the thread (it ends by itself once SMTC failed), so the report is in.
+        drop(keys);
+        let updates: Vec<String> = std::iter::from_fn(|| inbox.try_recv())
+            .map(|u| match u {
+                crate::inbox::Update::Status(s) => s,
+                other => format!("not a status: {other:?}"),
+            })
+            .collect();
+        assert_eq!(updates, ["Media keys are unavailable: SMTC is not there today"]);
     }
 
     #[cfg(windows)]

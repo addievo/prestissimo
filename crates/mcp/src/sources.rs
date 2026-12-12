@@ -31,29 +31,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The library database the player keeps (`%LOCALAPPDATA%\amtui\library.db`), opened read-only
-/// on first use (`am_library::open_read_only`): am-mcp never creates, rebuilds or moves it. A
-/// library that does not exist yet reads as empty until the player syncs one.
+/// The library database the player keeps (`%LOCALAPPDATA%\amtui\library.db`), read through a
+/// read-only connection (`am_library::open_read_only`) opened for each call and closed when it
+/// returns. am-mcp never creates, rebuilds or moves the database and never changes its contents
+/// (SQLite may still create its `-wal` and `-shm` files next to it, rebuild the WAL index, and
+/// leave both files behind). A library that does not exist yet reads as empty until the player
+/// syncs one.
+///
+/// Why a connection per call rather than one kept open: on a 50,000-song library a search with
+/// open and close takes 1.4 to 2.2 ms (95th percentile) against 0.3 to 0.5 ms on a kept
+/// connection (the tests below and crates/library/tests/read_only.rs), so about 1 to 1.5 ms more
+/// per call, and AI clients call tools seconds apart. One state costs more: after the player
+/// exited uncleanly with a full WAL, and until it next runs, every call also re-reads the
+/// leftover WAL to rebuild its index (about 20 to 23 ms for a full 50,000-song WAL, measured in
+/// read_only.rs), since a read-only connection cannot fold the WAL into the database and the
+/// next first opener starts the index afresh. A kept connection would hold the database
+/// and its WAL files open for as long as am-mcp runs (hours): on Windows the player then cannot
+/// move a damaged library aside, so it fails to start, and the user cannot delete the file; and
+/// a newer player's rebuild of the tables would go unseen until a query failed. Opened per call,
+/// nothing is held between calls, every call checks the schema version inside its own snapshot
+/// ([`am_library::Library::read_checked`]), and tool calls running at the same time do not wait
+/// for each other.
 pub struct LocalLibrary {
     path: PathBuf,
-    db: Mutex<Option<am_library::Library>>,
 }
 
 impl LocalLibrary {
     pub fn new(path: PathBuf) -> Self {
-        LocalLibrary { path, db: Mutex::new(None) }
+        LocalLibrary { path }
     }
 
     fn with<T: Default>(&self, f: impl FnOnce(&am_library::Library) -> Result<T>) -> Result<T> {
-        let mut db = lock(&self.db);
-        if db.is_none() {
-            if !self.path.is_file() {
-                // Not synced yet: nothing to read, and nothing to create here.
-                return Ok(T::default());
-            }
-            *db = Some(am_library::open_read_only(&self.path)?);
+        if !self.path.is_file() {
+            // Not synced yet: nothing to read, and nothing to create here.
+            return Ok(T::default());
         }
-        f(db.as_ref().expect("opened above"))
+        // Closed when this returns, an error included.
+        am_library::open_read_only(&self.path)?.read_checked(f)
     }
 }
 
@@ -153,19 +167,190 @@ mod tests {
         drop(lib);
     }
 
-    #[test]
-    fn an_existing_library_opens_lazily_and_searches() {
-        let dir = std::env::temp_dir().join(format!("am-mcp-lib-test-existing-{}", std::process::id()));
+    /// What the player syncs from: `songs`, and one playlist ("Everything") holding the first
+    /// `playlist` of them.
+    struct Synced {
+        songs: Vec<Song>,
+        playlist: usize,
+    }
+
+    impl am_library::LibrarySource for Synced {
+        fn songs(&self, _progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<Song>> {
+            Ok(self.songs.clone())
+        }
+        fn albums(&self) -> Result<Vec<am_library::Album>> {
+            Ok(Vec::new())
+        }
+        fn playlists(&self) -> Result<Vec<Playlist>> {
+            Ok(vec![Playlist { name: "Everything".into(), library_id: Some("p.1".into()), ..Default::default() }])
+        }
+        fn playlist_tracks(&self, _playlist: &Playlist) -> Result<Vec<Song>> {
+            Ok(self.songs[..self.playlist].to_vec())
+        }
+    }
+
+    /// splitmix64: deterministic, well spread.
+    fn mix(i: u64) -> u64 {
+        let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A made-up word for `k`, one of about 2,000, so that names spread over a vocabulary the way
+    /// real titles do (a name shared by every song would make every query rank the whole library).
+    fn word(k: u64) -> String {
+        const ON: [&str; 18] = ["b", "c", "d", "f", "g", "h", "j", "k", "l", "m", "n", "p", "r", "s", "t", "v", "w", "z"];
+        const VO: [&str; 10] = ["a", "e", "i", "o", "u", "ai", "ea", "ou", "oo", "y"];
+        const CO: [&str; 11] = ["", "n", "r", "s", "l", "m", "x", "nd", "st", "ck", "ng"];
+        format!("{}{}{}", ON[(k % 18) as usize], VO[(k / 18 % 10) as usize], CO[(k / 180 % 11) as usize])
+    }
+
+    /// Song `i`: two made-up words for the title, artist and album; a small library is
+    /// "Song 0", "Song 1", ... instead.
+    fn made_up_song(i: usize, small: bool) -> Song {
+        let h = mix(i as u64);
+        let (name, artist, album) = if small {
+            (format!("Song {i}"), "Artist".to_string(), "Album".to_string())
+        } else {
+            (
+                format!("{} {}", word(h), word(h >> 16)),
+                format!("{} {}", word(h >> 32 & 0xFFF), word(h >> 44 & 0xF)),
+                format!("{} {}", word(h >> 48), word(i as u64 / 13)),
+            )
+        };
+        Song {
+            catalog_id: Some(format!("{}", 1_500_000_000 + i)),
+            library_id: Some(format!("i.{i:08X}")),
+            name,
+            artist,
+            album,
+            duration_ms: 200_000,
+            ..Song::default()
+        }
+    }
+
+    /// Syncs a library of `songs` songs into `path` the way the player does, and closes it.
+    fn player_synced(path: &std::path::Path, songs: usize, playlist: usize) {
+        let songs = (0..songs).map(|i| made_up_song(i, songs < 100)).collect();
+        let mut lib = am_library::open(path).unwrap();
+        lib.sync(&Synced { songs, playlist }, &mut |_| {}).unwrap();
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("am-mcp-lib-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn everything() -> Playlist {
+        Playlist { name: "Everything".into(), library_id: Some("p.1".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn between_calls_no_file_of_the_library_is_held_open() {
+        let dir = temp("held");
         let path = dir.join("library.db");
-        // The player made it (an empty, current library).
-        drop(am_library::open(&path).unwrap());
-        let lib = LocalLibrary::new(path);
-        assert!(lib.db.lock().unwrap().is_none(), "nothing is opened until a tool asks");
-        assert!(lib.search("anything", 10).unwrap().is_empty());
-        assert!(lib.db.lock().unwrap().is_some(), "opened by the first search, and kept");
-        assert!(lib.playlists().unwrap().is_empty());
-        drop(lib);
+        player_synced(&path, 3, 2);
+        let lib = LocalLibrary::new(path.clone());
+        assert_eq!(lib.search("song", 10).unwrap().len(), 3);
+        // On Windows an open SQLite file can be neither renamed nor deleted: the player moving a
+        // damaged library aside needs both.
+        let aside = dir.join("library.db.bad");
+        std::fs::rename(&path, &aside).expect("library.db is not held open between calls");
+        std::fs::rename(&aside, &path).unwrap();
+        assert_eq!(lib.playlists().unwrap().len(), 1);
+        assert_eq!(lib.playlist_songs(&everything()).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).expect("no file in the folder is held open");
+        assert!(lib.search("song", 10).unwrap().is_empty(), "a library that is gone reads as empty");
+        assert!(!dir.exists(), "and is not created again");
+    }
+
+    /// `PRAGMA user_version`, read from or written into the header of a closed database (bytes
+    /// 60 to 63, big endian), as a player of another version leaves it.
+    fn header_version(path: &std::path::Path) -> u32 {
+        let bytes = std::fs::read(path).unwrap();
+        u32::from_be_bytes(bytes[60..64].try_into().unwrap())
+    }
+
+    fn set_header_version(path: &std::path::Path, version: u32) {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[60..64].copy_from_slice(&version.to_be_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_schema_version_change_is_seen_by_the_next_call_and_so_is_the_rebuild() {
+        let dir = temp("version");
+        let path = dir.join("library.db");
+        player_synced(&path, 3, 2);
+        let lib = LocalLibrary::new(path.clone());
+        assert_eq!(lib.search("song", 10).unwrap().len(), 3);
+        // A newer player changed the schema since the last call.
+        let ours = header_version(&path);
+        set_header_version(&path, ours + 1);
+        let err = lib.search("song", 10).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("schema version {}", ours + 1)), "{err:#}");
+        assert!(lib.playlists().is_err());
+        assert_eq!(header_version(&path), ours + 1, "am-mcp rebuilt nothing");
+        // A player of this version rebuilt it: the next call reads it, nothing stale was kept.
+        set_header_version(&path, ours);
+        assert_eq!(lib.search("song", 10).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn calls_on_a_50k_song_library_stay_within_budget() {
+        // Largest plausible library: 50,000 songs and a 5,000-song playlist, each call opening
+        // and closing its own connection.
+        let dir = temp("big");
+        let path = dir.join("library.db");
+        player_synced(&path, 50_000, 5_000);
+        // What a user asks for: a word of a song's title, often with the start of another.
+        let queries: Vec<String> = (0..200u64)
+            .map(|q| {
+                let s = made_up_song((mix(q + 7) % 50_000) as usize, false);
+                let mut words = s.name.split(' ');
+                let first = words.next().unwrap_or_default();
+                match (q % 3, words.next()) {
+                    (0, Some(second)) => format!("{first} {}", &second[..second.len().min(2)]),
+                    (1, _) => first.to_string(),
+                    _ => format!("{first} {}", &s.artist[..s.artist.len().min(3)]),
+                }
+            })
+            .collect();
+        let p95 = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() * 95 / 100]
+        };
+        let timed = |f: &dyn Fn(&str)| {
+            p95(queries
+                .iter()
+                .map(|q| {
+                    let t = std::time::Instant::now();
+                    f(q);
+                    t.elapsed()
+                })
+                .collect())
+        };
+        let lib = LocalLibrary::new(path.clone());
+        let per_call = timed(&|q: &str| assert!(!lib.search(q, 25).unwrap().is_empty(), "{q}"));
+        // The same searches on one kept connection: the difference is the open and close.
+        let kept = am_library::open_read_only(&path).unwrap();
+        let on_kept = timed(&|q: &str| drop(kept.read_checked(|l| l.search(q, 25)).unwrap()));
+        drop(kept);
+        // The 5,000-song playlist, 40 times: the read-write suite's 10 ms playlist budget
+        // (crates/library/tests/library.rs) covers the open and close too.
+        let playlist = p95((0..40)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                assert_eq!(lib.playlist_songs(&everything()).unwrap().len(), 5_000);
+                t.elapsed()
+            })
+            .collect());
+        eprintln!("search p95 {per_call:?} per call, {on_kept:?} on a kept connection; a 5,000-song playlist p95 {playlist:?}");
+        assert!(per_call < std::time::Duration::from_millis(10), "search p95 {per_call:?}");
+        assert!(playlist < std::time::Duration::from_millis(10), "playlist p95 {playlist:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

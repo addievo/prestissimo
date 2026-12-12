@@ -62,11 +62,13 @@ pub fn run_app<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: &Path) -> 
     run_app_with(app, state_path, None)
 }
 
-/// [`run_app`] that also keeps the Windows media overlay (and so the media keys) in step.
+/// [`run_app`] that also keeps the Windows media overlay (and so the media keys) in step. They
+/// start with the first song (see [`media_keys::LazyMediaKeys`]); should that fail, the status
+/// line says why.
 pub fn run_app_with<C: Catalog, E: EngineLink>(
     mut app: App<C, E>,
     state_path: &Path,
-    media_keys: Option<&media_keys::MediaKeys>,
+    media_keys: Option<&mut media_keys::LazyMediaKeys>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Wake>();
     // One wake message per burst of engine events: the loop drains them all at once.
@@ -129,7 +131,7 @@ fn event_loop<B, C, E>(
     pending: &AtomicBool,
     engine_wakes: bool,
     state_path: Option<&Path>,
-    media_keys: Option<&media_keys::MediaKeys>,
+    mut media_keys: Option<&mut media_keys::LazyMediaKeys>,
 ) -> Result<LoopStats>
 where
     B: Backend,
@@ -148,8 +150,12 @@ where
         app.poll_engine();
         app.poll_inbox();
         app.prepare();
-        if let Some(keys) = media_keys {
-            keys.update(app.now_playing().as_ref());
+        // After everything that can change what plays, so a change reaches the overlay in the
+        // pass that made it (the loop may sleep for good after this pass).
+        if let Some(keys) = media_keys.as_deref_mut() {
+            if let Some(e) = keys.update(app.now_playing().as_ref()) {
+                app.set_status(format!("Media keys are off: {e:#}"));
+            }
         }
         if app.take_dirty() {
             terminal.draw(|f| ui::render(f, app))?;
@@ -348,5 +354,133 @@ mod tests {
         quitter.join().unwrap();
         assert!((3..=5).contains(&stats.ticks), "about four ticks a second: {stats:?}");
         assert!(stats.frames > stats.ticks, "each tick moves the bar: {stats:?}");
+    }
+
+    /// [`RecordingEngine`] behind a link that can wake the loop, as `ProcessEngine` can: the loop
+    /// then never polls it, and ticks only while a song plays.
+    #[derive(Default)]
+    struct WakingEngine {
+        inner: RecordingEngine,
+        waker: Option<engine::Waker>,
+    }
+
+    impl EngineLink for WakingEngine {
+        fn send(&mut self, cmd: Command) -> Result<()> {
+            self.inner.send(cmd)
+        }
+        fn try_recv(&mut self) -> Option<Event> {
+            self.inner.try_recv()
+        }
+        fn set_waker(&mut self, waker: engine::Waker) -> bool {
+            self.waker = Some(waker);
+            true
+        }
+    }
+
+    /// Quits the loop when dropped (the search box must not have the focus, or `q` is typed
+    /// into it), so a client that fails an assertion still ends the loop.
+    struct QuitOnDrop(Sender<Wake>);
+
+    impl Drop for QuitOnDrop {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // Whatever has the focus now: leave the search box first.
+                key(&self.0, KeyCode::Esc);
+            }
+            key(&self.0, KeyCode::Char('q'));
+        }
+    }
+
+    /// Remote control (am-mcp) drives the TUI loop through the inbox: an idle spell, then Play,
+    /// Next and Pause, each answered before the next, then another idle spell and `q`. Nothing
+    /// else wakes the loop: the engine link can wake it, and a loading or paused song does not
+    /// tick. With media keys, the client also checks after each answer that the overlay got the
+    /// change before the loop slept again, and that it got nothing while idle. Returns the loop's
+    /// stats, the starts of the media keys and what reached the overlay.
+    fn remote_session(with_keys: bool) -> (LoopStats, u64, Vec<Option<media_keys::Shown>>) {
+        use am_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+        let songs = (0..10)
+            .map(|i| am_apple::Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() })
+            .collect();
+        let mut app = App::new(FakeCatalog::new(songs), WakingEngine::default(), Saved::default());
+        app.resize(200, 60);
+        // Out of the search box (focused at start), so that `q` quits.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        // Wired as run_app_with wires it.
+        let (tx, rx) = mpsc::channel::<Wake>();
+        let pending = Arc::new(AtomicBool::new(false));
+        let waker: engine::Waker = {
+            let (tx, pending) = (tx.clone(), pending.clone());
+            Arc::new(move || {
+                if !pending.swap(true, Ordering::AcqRel) {
+                    let _ = tx.send(Wake::Engine);
+                }
+            })
+        };
+        app.inbox_ref().unwrap().set_waker(waker.clone());
+        let engine_wakes = app.engine_mut().set_waker(waker);
+        assert!(engine_wakes);
+
+        let starts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (keys, forwards) = media_keys::MediaKeys::detached();
+        let mut lazy = {
+            let starts = starts.clone();
+            media_keys::LazyMediaKeys::new(move || {
+                starts.fetch_add(1, Ordering::Relaxed);
+                Ok(keys)
+            })
+        };
+        let client = {
+            let starts = starts.clone();
+            std::thread::spawn(move || {
+                let _quit = QuitOnDrop(tx);
+                let ask = |request| {
+                    let (reply, answer) = mpsc::channel();
+                    n.send(Update::Control { request, reply });
+                    answer.recv_timeout(Duration::from_secs(3)).expect("the loop answers")
+                };
+                let mut shown = Vec::new();
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(starts.load(Ordering::Relaxed), 0, "nothing in the player: no media session");
+                let info = |i: usize| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() };
+                let play = ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 };
+                for request in [play, ControlRequest::Next, ControlRequest::Pause] {
+                    assert_eq!(ask(request), ControlResponse::Ok);
+                    if with_keys {
+                        // Nothing wakes the loop again before this: a forward left for a later
+                        // pass would never come.
+                        shown.push(forwards.recv_timeout(Duration::from_secs(1)).expect("forwarded by the pass that made the change"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                (shown, forwards)
+            })
+        };
+        let t = Instant::now();
+        let stats = event_loop(&mut term, &mut app, &rx, &pending, engine_wakes, None, with_keys.then_some(&mut lazy)).unwrap();
+        let took = t.elapsed();
+        let (mut shown, forwards) = client.join().expect("the client's checks passed");
+        // Whatever reached the overlay after the last change: the idle spell and the quit.
+        shown.extend(forwards.try_iter());
+        // 200 + 3 x 50 + 300 ms of waiting, plus the work itself.
+        assert!(took < Duration::from_millis(650 + 350), "the session took {took:?}");
+        (stats, starts.load(Ordering::Relaxed), shown)
+    }
+
+    #[test]
+    fn media_keys_start_with_the_first_song_and_get_each_change_in_the_pass_that_made_it() {
+        let (with, starts, shown) = remote_session(true);
+        let (without, _, _) = remote_session(false);
+        assert_eq!(starts, 1, "started once, by Play");
+        let seen: Vec<_> = shown.iter().map(|s| s.as_ref().map(|s| (s.title.as_str(), s.status))).collect();
+        use media_keys::Status;
+        assert_eq!(seen, [Some(("Song 000", Status::Playing)), Some(("Song 001", Status::Playing)), Some(("Song 001", Status::Paused))], "one forward per change, none while idle");
+        // The overlay costs the loop nothing: three requests and the quit, no timer.
+        assert_eq!((with.wakes, with.ticks), (4, 0), "{with:?}");
+        assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
     }
 }

@@ -51,8 +51,18 @@ fn run(headless: bool) -> anyhow::Result<()> {
         Err(e) => Some(format!("Remote control is off: {e:#}")),
     };
     // Media keys and the Windows media overlay, in both modes: headless (started by am-mcp) has no
-    // terminal, so the keyboard's play/pause and next keys are the only local control there.
-    let media_keys = am_tui::media_keys::start(notifier.clone());
+    // terminal, so the keyboard's play/pause and next keys are the only local control there. The
+    // loops start them with the first song, not now: an amtui media session with nothing in it
+    // could take the play/pause key from the app the user paused (am-mcp starts a headless
+    // player to answer a player request such as what is playing or the queue, with nothing
+    // playing). The TUI shows a failure on its status line: a failed start, or SMTC not coming
+    // up on the media keys thread afterwards. Nobody reads a headless one, so headless both go
+    // to headless.log.
+    let media_keys = if headless {
+        am_tui::media_keys::LazyMediaKeys::logging(notifier.clone(), log_headless)
+    } else {
+        am_tui::media_keys::LazyMediaKeys::on(notifier.clone())
+    };
     let engine = ProcessEngine::new()?;
     let state_path = am_tui::state::state_path();
     let demo = cfg!(feature = "demo") || std::env::var_os("AM_DEMO").is_some_and(|v| v == "1");
@@ -110,26 +120,27 @@ fn launch<C: Catalog, E: EngineLink>(
     state_path: &Path,
     headless: bool,
     remote_off: Option<String>,
-    media_keys: anyhow::Result<am_tui::media_keys::MediaKeys>,
+    mut media_keys: am_tui::media_keys::LazyMediaKeys,
 ) -> anyhow::Result<()> {
-    let mut notes: Vec<String> = remote_off.into_iter().collect();
-    let media_keys = match media_keys {
-        Ok(keys) => Some(keys),
-        Err(e) => {
-            notes.push(format!("Media keys are off: {e:#}"));
-            None
-        }
-    };
     if headless {
-        // Nobody reads a headless status line: a failure to get media keys is not fatal there.
-        return am_tui::headless::run_headless_with(app, Some(state_path), media_keys.as_ref());
+        // Media keys that fail (to start, or SMTC afterwards) are not fatal there: it is logged.
+        return am_tui::headless::run_headless_with(app, Some(state_path), Some(&mut media_keys));
     }
-    if !notes.is_empty() {
-        app.set_status(notes.join("; "));
+    if let Some(note) = remote_off {
+        app.set_status(note);
     }
-    // The media keys outlive the terminal session and are dropped (taking amtui off the overlay)
-    // after the terminal is restored.
-    am_tui::run_app_with(app, state_path, media_keys.as_ref())
+    // The media keys (once the first song started them) outlive the terminal session and are
+    // dropped (taking amtui off the overlay) after the terminal is restored.
+    am_tui::run_app_with(app, state_path, Some(&mut media_keys))
+}
+
+/// Appends a line about this headless player to `%LOCALAPPDATA%\amtui\headless.log`.
+fn log_headless(what: &str) {
+    let log = am_tui::state::local_dir().join("headless.log");
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    am_tui::engine::log_line(&log, &format!("{} am --headless (pid {}): {what}", now_unix(), std::process::id()));
 }
 
 /// Connects to Apple Music off the UI thread; syncs the library when asked; serves lyrics.

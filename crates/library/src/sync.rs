@@ -30,7 +30,9 @@ const SAVE_REPORT_EVERY: usize = 8192;
 
 /// How long one attempt of the post-sync checkpoint waits for readers to leave the query they
 /// are in, and how many attempts it makes. Reads take milliseconds, so the first attempt
-/// normally succeeds; the bound keeps a reader that never lets go from stalling the sync.
+/// normally succeeds; the bound keeps a reader that never lets go from stalling the sync. The
+/// nominal worst case is 3 x 150 ms, but SQLite's busy handler sleeps in steps, so on Windows a
+/// sync racing a read has been measured at about 700 ms.
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(150);
 const CHECKPOINT_ATTEMPTS: usize = 3;
 

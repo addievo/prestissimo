@@ -712,10 +712,6 @@ fn a_damaged_library_file_is_set_aside_and_replaced() {
     assert_eq!(names(&lib.search("refilled", 10).unwrap()), ["Refilled"]);
 }
 
-fn wal_len(db: &std::path::Path) -> u64 {
-    std::fs::metadata(db.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0)
-}
-
 /// A reader busy on its own connection (the UI) must not leave the sync's whole WAL behind.
 #[test]
 fn sync_truncates_the_wal_while_another_connection_keeps_reading() {
@@ -753,7 +749,6 @@ fn sync_truncates_the_wal_while_another_connection_keeps_reading() {
     assert!(wal < 1 << 20, "WAL is {wal} bytes after a sync with a busy reader");
 }
 
-const RECOVERY_OPEN_BUDGET: Duration = Duration::from_millis(60);
 
 /// The rare worst case for open(): the process died after a full-library sync committed but
 /// before its WAL was checkpointed (here a reader held its snapshot across the whole sync), so
@@ -804,17 +799,10 @@ fn default_path_is_under_local_app_data() {
 // ---------------------------------------------------------------------------------------------
 // The largest plausible library, against the budgets
 
-const SYNC_BUDGET: Duration = Duration::from_millis(2500);
-const OPEN_BUDGET: Duration = Duration::from_millis(30);
-const SEARCH_P95_BUDGET: Duration = Duration::from_millis(5);
 const PAGE_BUDGET: Duration = Duration::from_millis(5);
 const PLAYLIST_BUDGET: Duration = Duration::from_millis(10);
 /// Not in the spec: an album's track list should open as fast as a browse page.
 const ALBUM_SONGS_BUDGET: Duration = Duration::from_millis(2);
-
-fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1000.0
-}
 
 #[test]
 fn big_library_meets_every_budget() {

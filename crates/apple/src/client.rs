@@ -366,3 +366,90 @@ fn scrape_dev_token(http: &ureq::Agent) -> Result<String> {
     }
     bail!("no developer token found in the web player bundle; set AM_DEV_TOKEN")
 }
+
+/// What Apple Music said about a user token (see [`Client::check_user_token`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenStatus {
+    /// Apple accepted it. `storefront` is the account's storefront, for example `us`.
+    Valid { storefront: String },
+    /// Apple refused it (HTTP 401 or 403): the token is wrong or has expired.
+    Refused { status: u16 },
+}
+
+impl Client {
+    /// A client for an explicit user token, so `am setup` can check a token before saving it.
+    /// The developer token comes from the same cache (or the web player) as in [`Client::new`];
+    /// nothing is sent with the user token until [`Client::check_user_token`].
+    pub fn with_user_token(user_token: &str) -> Result<Client> {
+        let user = user_token.trim();
+        if user.is_empty() {
+            bail!("the Apple Music user token is empty");
+        }
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .user_agent(UA)
+            .build()
+            .into();
+        let dev = dev_token(&http)?;
+        Ok(Client { http, dev, user: user.to_string(), storefront: String::new(), shared: Arc::new(Shared::new()) })
+    }
+
+    /// One cheap request (GET /v1/me/storefront, a few hundred bytes) that tells whether Apple
+    /// accepts the user token. Network failures and unexpected answers are errors.
+    pub fn check_user_token(&self) -> Result<TokenStatus> {
+        let (status, body) = self.api_body("/v1/me/storefront", &[])?;
+        token_status(status, &body)
+    }
+}
+
+/// Reads the answer to GET /v1/me/storefront as a verdict on the user token.
+pub(crate) fn token_status(status: u16, body: &str) -> Result<TokenStatus> {
+    match status {
+        200 => {
+            let v: Value = serde_json::from_str(body).context("reading the storefront answer")?;
+            let id = v["data"][0]["id"].as_str().filter(|s| !s.is_empty());
+            let id = id.ok_or_else(|| anyhow!("Apple Music accepted the token but named no storefront"))?;
+            Ok(TokenStatus::Valid { storefront: id.to_string() })
+        }
+        401 | 403 => Ok(TokenStatus::Refused { status }),
+        _ => bail!("GET /v1/me/storefront: HTTP {status}: {}", clip(body, 200)),
+    }
+}
+
+#[cfg(test)]
+mod token_status_tests {
+    use super::{token_status, TokenStatus};
+    use std::time::Instant;
+
+    #[test]
+    fn a_storefront_answer_means_the_token_works() {
+        let body = r#"{"data":[{"id":"au","type":"storefronts","attributes":{"name":"Australia"}}]}"#;
+        assert_eq!(token_status(200, body).unwrap(), TokenStatus::Valid { storefront: "au".into() });
+    }
+
+    #[test]
+    fn unauthorized_and_forbidden_mean_wrong_or_expired() {
+        assert_eq!(token_status(401, "").unwrap(), TokenStatus::Refused { status: 401 });
+        assert_eq!(token_status(403, "{\"errors\":[]}").unwrap(), TokenStatus::Refused { status: 403 });
+    }
+
+    #[test]
+    fn other_answers_are_errors_not_verdicts() {
+        assert!(token_status(500, "oops").is_err());
+        assert!(token_status(429, "").is_err());
+        assert!(token_status(200, "not json").is_err());
+        assert!(token_status(200, r#"{"data":[]}"#).is_err());
+        assert!(token_status(200, r#"{"data":[{"id":""}]}"#).is_err());
+    }
+
+    #[test]
+    fn budget_a_64_mib_error_body_is_clipped_quickly() {
+        // The largest body api_body reads (64 MiB): the error message stays short and fast.
+        let body = "x".repeat(64 << 20);
+        let t = Instant::now();
+        let e = token_status(502, &body).unwrap_err().to_string();
+        assert!(e.len() < 300, "{}", e.len());
+        assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+    }
+}

@@ -558,3 +558,26 @@ impl Reference {
         hits.into_iter().take(limit).map(|(_, i)| i).collect()
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Budgets, shared by the read-write suite (library.rs) and the read-only one (read_only.rs), so
+// both hold a 50,000-song library to the same numbers
+
+/// A full 50,000-song sync, fetching included.
+pub const SYNC_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
+/// Opening an existing 50,000-song library.
+pub const OPEN_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
+/// The 95th percentile of a search over it.
+pub const SEARCH_P95_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
+/// The first open after an unclean exit left a full-library WAL behind: recovery, not a clean
+/// open.
+pub const RECOVERY_OPEN_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
+
+pub fn ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// Bytes in the WAL next to `db` (0 when there is none).
+pub fn wal_len(db: &Path) -> u64 {
+    std::fs::metadata(db.with_extension("db-wal")).map(|m| m.len()).unwrap_or(0)
+}

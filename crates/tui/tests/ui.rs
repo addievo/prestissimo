@@ -399,3 +399,169 @@ fn a_tiny_terminal_does_not_panic() {
         draw(&mut term, &app);
     }
 }
+
+// ---- Apple Music catalogue search in the search view ----
+
+type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// Hooks up a catalogue search that only records the queries, and a real inbox; answers are sent
+/// through the returned notifier, as the search worker sends them.
+fn hook_catalog(app: &mut TestApp) -> (am_tui::Notifier, Asked) {
+    let asked: Asked = Default::default();
+    let log = asked.clone();
+    app.set_catalog_search(move |q| log.borrow_mut().push(q));
+    let (notifier, inbox) = am_tui::inbox();
+    app.set_inbox(inbox);
+    (notifier, asked)
+}
+
+fn catalog_song(i: usize) -> am_apple::Song {
+    am_apple::Song {
+        catalog_id: Some(format!("apple-{i}")),
+        name: format!("Catalogue Find {i:02}"),
+        artist: "Somebody Elsewhere".into(),
+        album: "Not In Your Library".into(),
+        duration_ms: 201_000,
+        ..Default::default()
+    }
+}
+
+fn answer(app: &mut TestApp, n: &am_tui::Notifier, query: &str, songs: Vec<am_apple::Song>) {
+    n.send(am_tui::Update::CatalogResults { query: query.into(), songs });
+    app.poll_inbox();
+}
+
+/// The first list row (below the tabs, the box and the headings) containing `needle`.
+fn list_row(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+    screen(term).iter().enumerate().skip(3).take(am_tui::ui::list_rows(H)).find(|(_, l)| l.contains(needle)).map(|(y, _)| y as u16)
+}
+
+#[test]
+fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
+    let library = ["Neon Rain", "Neon Lights", "Quiet Hours", "Paper Moon"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| am_apple::Song {
+            catalog_id: Some(format!("lib-{i}")),
+            name: name.to_string(),
+            artist: "Local Artist".into(),
+            album: "Local Album".into(),
+            duration_ms: 180_000,
+            ..Default::default()
+        })
+        .collect();
+    let mut app = new_app(FakeCatalog::new(library), View::Search);
+    let (n, asked) = hook_catalog(&mut app);
+    let mut term = terminal();
+    draw(&mut term, &app);
+    assert!(screen(&term)[1].contains("search your library and Apple Music"), "{}", screen(&term)[1]);
+    for c in "neon".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(asked.borrow().last().map(String::as_str), Some("neon"));
+    draw(&mut term, &app);
+    // Two library rows (3 and 4), then the section header, waiting.
+    let header = list_row(&term, "Apple Music").expect("the section header");
+    assert_eq!(header, 5);
+    let s = screen(&term);
+    assert!(s[5].contains("Searching Apple Music..."), "{}", s[5]);
+    assert!(!s[(H - 1) as usize].contains("Apple Music"), "not on the status line: {}", s[(H - 1) as usize]);
+    let title_x = s[5].find("Apple Music").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(title_x, 5)].fg, Color::Rgb(250, 45, 85));
+
+    // The answer: one of its songs is already in the library results and is not listed twice.
+    let mut songs = vec![catalog_song(1)];
+    songs.push(am_apple::Song { catalog_id: Some("lib-0".into()), name: "Neon Rain".into(), ..Default::default() });
+    songs.push(catalog_song(2));
+    answer(&mut app, &n, "neon", songs);
+    assert!(app.take_dirty());
+    draw(&mut term, &app);
+    let s = screen(&term);
+    assert!(s[1].contains("2 songs · 2 on Apple Music"), "{}", s[1]);
+    assert!(s[5].contains("Apple Music") && s[5].contains("2 more songs") && !s[5].contains("Searching"), "{}", s[5]);
+    assert!(s[6].contains("Catalogue Find 01") && s[6].contains("Somebody Elsewhere") && s[6].contains("3:21"), "{}", s[6]);
+    assert!(s[7].contains("Catalogue Find 02"), "{}", s[7]);
+    assert_eq!(s.iter().filter(|l| l.contains("Neon Rain")).count(), 1);
+    // Idle afterwards: nothing to redraw.
+    app.poll_inbox();
+    app.prepare();
+    assert!(!app.take_dirty());
+
+    // The cursor goes from the library into the section, stepping over its header.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    draw(&mut term, &app);
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "the first Apple Music row is selected");
+    assert_ne!(buf[(1, 5)].bg, Color::Rgb(46, 46, 58), "the header never is");
+
+    // A query nothing in the library matches: the section is the whole list; a failure shows its
+    // short reason in the header, in the warning colour, and never on the status line.
+    press(&mut app, KeyCode::Char('x'));
+    draw(&mut term, &app);
+    assert_eq!(list_row(&term, "Apple Music"), Some(3));
+    assert!(screen(&term)[1].contains("none in your library"), "{}", screen(&term)[1]);
+    n.send(am_tui::Update::CatalogFailed { query: "neonx".into(), message: "offline".into() });
+    app.poll_inbox();
+    draw(&mut term, &app);
+    let s = screen(&term);
+    assert!(s[3].contains("Apple Music") && s[3].contains("offline") && !s[3].contains("Searching"), "{}", s[3]);
+    let x = s[3].find("offline").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(x, 3)].fg, Color::Yellow);
+    assert!(!s[(H - 1) as usize].contains("offline"));
+    assert_eq!(app.status(), None);
+}
+
+#[test]
+fn search_keystrokes_with_25_apple_music_songs_shown_stay_within_budget() {
+    // First frame with the catalogue search hooked up, from construction.
+    let catalog = FakeCatalog::demo(SONGS);
+    let t = Instant::now();
+    let mut app = new_app(catalog, View::Search);
+    let (n, asked) = hook_catalog(&mut app);
+    let mut term = terminal();
+    draw(&mut term, &app);
+    let first = t.elapsed();
+    assert!(first < Duration::from_millis(50), "first frame took {first:?}");
+
+    // The keystroke budget, each key a worst case: its library search, its catalogue request,
+    // the 25-song answer for it arriving in the same pass, and the frame.
+    let catalogue: Vec<am_apple::Song> = (0..25).map(catalog_song).collect();
+    let mut keys: Vec<KeyCode> = Vec::new();
+    for text in ["e", "midnight river", "the golden heart", "zzzz qqq", "the zz", "heart qqq", "vol zz"] {
+        keys.extend(text.chars().map(KeyCode::Char));
+        keys.extend(std::iter::repeat_n(KeyCode::Backspace, text.chars().count()));
+    }
+    keys.extend("electric blue".chars().map(KeyCode::Char));
+    let mut times = Vec::with_capacity(keys.len());
+    let mut section_on_screen = 0;
+    for code in keys {
+        let songs = catalogue.clone();
+        let t = Instant::now();
+        press(&mut app, code);
+        let query = app.search_query().to_string();
+        answer(&mut app, &n, &query, songs);
+        draw(&mut term, &app);
+        times.push(t.elapsed());
+        if list_row(&term, "Catalogue Find 00").is_some() {
+            section_on_screen += 1;
+        }
+    }
+    let (count, p, worst) = (times.len(), p95(times.clone()), *times.iter().max().unwrap());
+    eprintln!("search keystrokes with 25 Apple Music songs: {count}, p95 {p:?}, worst {worst:?}");
+    assert!(p < Duration::from_millis(16), "per-keystroke p95 {p:?}");
+    assert!(section_on_screen > 10, "the Apple Music rows were drawn on {section_on_screen} frames");
+    assert_eq!(app.catalog_results().len(), 25);
+    assert!(asked.borrow().len() > 50, "a request per query change: {}", asked.borrow().len());
+    assert!(asked.borrow().iter().all(|q| q.trim().chars().count() >= 2));
+
+    // The far end of the list: the last Apple Music song, below 500 library results.
+    press(&mut app, KeyCode::Esc);
+    let t = Instant::now();
+    press(&mut app, KeyCode::Char('G'));
+    draw(&mut term, &app);
+    let bottom = t.elapsed();
+    assert!(bottom < Duration::from_millis(16), "G took {bottom:?}");
+    assert!(list_row(&term, "Catalogue Find 24").is_some());
+    assert!(!app.wants_tick());
+}

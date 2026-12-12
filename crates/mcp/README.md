@@ -18,8 +18,10 @@ It speaks MCP over stdio. The client starts it; you never run it by hand.
   `%LOCALAPPDATA%\amtui\headless.log`.
 - Searches never go through the player: the local library (`%LOCALAPPDATA%\amtui\library.db`,
   synced by `am`) is read directly, and the catalogue is asked directly.
-- Nothing is touched at startup. The handshake is answered in milliseconds; the library opens on
-  the first tool that needs it, and Apple Music is contacted on the first catalogue tool.
+- Nothing is touched at startup. The handshake is answered in milliseconds; the library is
+  opened read-only for each tool call that needs it and closed after (so it never pins the file
+  while the player rebuilds or replaces it), and Apple Music is contacted on the first catalogue
+  tool.
 - There is no lyrics tool, on purpose.
 - A player that does not answer a command within 3 seconds says it is busy. The command is still
   queued in the player and may run, so a busy answer means "check `now_playing`", not "try again".
@@ -51,9 +53,10 @@ It speaks MCP over stdio. The client starts it; you never run it by hand.
 
 When both `query` and `catalog_id` are given, `catalog_id` is used.
 
-## Build
+## Install
 
-From the repository root:
+`install.ps1` at the repository root builds everything and puts `am`, `am-engine` and `am-mcp`
+on your PATH; see docs/setup.md. To build by hand, from the repository root:
 
 ```powershell
 .\build.ps1 build --release
@@ -64,7 +67,15 @@ one folder (or set `AM_PLAYER` to the full path of `am.exe`).
 
 ## Register it
 
-Below, `<path>` is the folder holding `am-mcp.exe`, for example
+The easy way:
+
+```powershell
+am connect claude-code      # or: codex, claude-desktop
+am connect --list           # where amtui is registered
+```
+
+`am connect` backs up the client's configuration first and changes only the `amtui` entry. To do
+it by hand instead, below, `<path>` is the folder holding `am-mcp.exe`, for example
 `C:\Users\you\PycharmProjects\amtui\target\release`.
 
 ### Claude Code

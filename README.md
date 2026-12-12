@@ -32,7 +32,9 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 ## How it works
 
 - `am` (crates/tui): the terminal UI (ratatui). It reads a local SQLite copy of your library
-  (crates/library), so browsing and search never wait on the network.
+  (crates/library), so browsing and search never wait on the network. Search also shows an
+  "Apple Music" section with catalogue results, fetched in the background once you pause typing,
+  so anything on Apple Music is one Enter away.
 - `am-engine` (crates/engine): the playback process. It asks Apple for the AES-CTR stream of a
   song, wraps its key id in a PlayReady header, lets Windows' PlayReady module build the license
   challenge and posts it to Apple's license server, then feeds the still-encrypted samples to a
@@ -46,11 +48,16 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 
 ## Setup
 
-1. Install Rust (rustup, MSVC toolchain).
-2. Sign in at music.apple.com in a browser, copy the `media-user-token` cookie, and save it as
-   `%APPDATA%\amtui\user-token.txt` (or set `AM_USER_TOKEN`).
-3. Build: `.\build.ps1 build --release` (caps the build at 6 threads, below-normal priority).
-4. Run `target\release\am.exe`. The first launch syncs your library in the background.
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1   # builds, installs, adds to PATH
+am setup                                                 # your Apple Music sign-in token
+am                                                       # first launch syncs your library
+```
+
+You need Rust (rustup, MSVC toolchain) to build. `am setup` explains where the token comes from
+(the `media-user-token` cookie of music.apple.com after you sign in), reads it without showing
+it, checks it with Apple and stores it readable only by your Windows account. Details, AI client
+setup and uninstalling: docs/setup.md.
 
 An audio output must be active (Windows renders protected audio only to a real endpoint). The
 very first song after installing or updating takes a few seconds longer: Windows checks a new
@@ -70,7 +77,8 @@ game has focus.
 `am-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop play, search and queue music:
 "play something from my Chill playlist", "what's playing?", "skip this". If the player is not
 open, it starts one without a window. Measured: handshake 3 ms, library search 3 ms, next song
-42 ms. Lyrics are never exposed to AI clients. Setup: crates/mcp/README.md. Access from claude.ai
+42 ms. Lyrics are never exposed to AI clients. Setup: `am connect claude-code` (or `codex`,
+`claude-desktop`); details in crates/mcp/README.md. Access from claude.ai
 (web and mobile) is designed in docs/remote-mcp.md.
 
 ## Development

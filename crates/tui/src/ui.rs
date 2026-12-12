@@ -5,7 +5,7 @@
 //! Layout, top to bottom: tabs, title or search box, column headings, the list (with the lyrics
 //! pane on its right when shown), a rule, now playing, progress, status.
 
-use crate::app::{playable, App, Cursor, PlayState, View};
+use crate::app::{playable, App, CatalogState, Cursor, PlayState, SearchState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::queue::Repeat;
@@ -208,16 +208,26 @@ fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) 
             if !s.query.trim().is_empty() {
                 let n = s.results.len();
                 let _ = match n {
+                    0 if s.catalog_shown() => write!(count, "none in your library "),
                     0 => write!(count, "no matches "),
                     n if n >= crate::app::SEARCH_LIMIT => write!(count, "{}+ songs ", thousands(n).as_str()),
                     1 => write!(count, "1 song "),
                     n => write!(count, "{} songs ", thousands(n).as_str()),
                 };
+                let more = s.catalog.songs.len();
+                if s.catalog_shown() && more > 0 {
+                    let _ = write!(count, "· {more} on Apple Music ");
+                }
             }
             let count_x = put_right(buf, r.right(), r.y, count.as_str(), x, muted);
             let room = count_x.saturating_sub(x + 1);
             if s.query.is_empty() {
-                let hint = if focused { "type to search your library" } else { "press / to search your library" };
+                let hint = match (focused, app.catalog_search_on()) {
+                    (true, true) => "type to search your library and Apple Music",
+                    (true, false) => "type to search your library",
+                    (false, true) => "press / to search your library and Apple Music",
+                    (false, false) => "press / to search your library",
+                };
                 put(buf, x, r.y, hint, room, Style::new().fg(DIM));
             } else {
                 put(buf, x, r.y, &s.query, room, Style::new());
@@ -306,11 +316,15 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
         View::Search => {
             song_headings(buf, head);
             let s = &app.search;
-            if s.results.is_empty() {
-                let msg = if s.query.trim().is_empty() { "Search your library: press / and type" } else { "No songs match" };
+            if s.row_count() == 0 {
+                let msg = match (s.query.trim().is_empty(), app.catalog_search_on()) {
+                    (true, true) => "Search your library and Apple Music: press / and type",
+                    (true, false) => "Search your library: press / and type",
+                    (false, _) => "No songs match",
+                };
                 centered(buf, rows, msg, Style::new().fg(DIM));
             } else {
-                song_rows(buf, rows, s.results.len(), s.cursor, |i| s.results.get(i), by_id, state);
+                search_rows(buf, rows, s, by_id, state);
             }
         }
         View::Songs => {
@@ -400,31 +414,96 @@ fn song_rows<'a>(
         if i == cursor.selected {
             buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(SELECTED_BG));
         }
-        let Some(song) = get(i) else {
-            put(buf, c.title.0, y, "…", c.title.1, Style::new().fg(DIM));
-            continue;
-        };
-        let is_current = state != PlayState::Stopped
-            && match current {
-                Current::Id(id) => id.is_some() && song.catalog_id.as_deref() == id,
-                Current::Slot(pos) => pos == Some(i),
-            };
-        let (main, side) = if !playable(song) {
-            (Style::new().fg(DIM), Style::new().fg(DIM))
-        } else if is_current {
-            (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
-        } else {
-            (Style::new(), Style::new().fg(MUTED))
-        };
-        if is_current {
-            put(buf, r.x + 1, y, state_symbol(state), 1, main);
-        }
-        put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
-        put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
-        put(buf, c.album.0, y, &song.album, c.album.1.saturating_sub(1), side);
-        put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), r.x, side);
+        let song = get(i);
+        let mark = song.filter(|s| is_current(s, i, current, state)).map(|_| state);
+        song_row(buf, &c, r.x, y, song, mark);
     }
     scrollbar(buf, r, len, cursor.top);
+}
+
+/// Whether the song on row `i` is the one playing (or paused, or loading).
+fn is_current(song: &Song, i: usize, current: Current<'_>, state: PlayState) -> bool {
+    state != PlayState::Stopped
+        && match current {
+            Current::Id(id) => id.is_some() && song.catalog_id.as_deref() == id,
+            Current::Slot(pos) => pos == Some(i),
+        }
+}
+
+/// One song row at `y`; `mark` is the play state when it is the current song. A row not loaded
+/// yet shows an ellipsis.
+fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>, mark: Option<PlayState>) {
+    let Some(song) = song else {
+        put(buf, c.title.0, y, "…", c.title.1, Style::new().fg(DIM));
+        return;
+    };
+    let (main, side) = if !playable(song) {
+        (Style::new().fg(DIM), Style::new().fg(DIM))
+    } else if mark.is_some() {
+        (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
+    } else {
+        (Style::new(), Style::new().fg(MUTED))
+    };
+    if let Some(state) = mark {
+        put(buf, x + 1, y, state_symbol(state), 1, main);
+    }
+    put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
+    put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
+    put(buf, c.album.0, y, &song.album, c.album.1.saturating_sub(1), side);
+    put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
+}
+
+/// The search view's rows: the library results, then the Apple Music section (its header row and
+/// its songs), one list under one cursor. Only the visible rows are touched.
+fn search_rows(buf: &mut Buffer, r: Rect, s: &SearchState, current: Current<'_>, state: PlayState) {
+    let c = song_cols(r.x, r.width);
+    let len = s.row_count();
+    let cursor = s.cursor;
+    let header = s.header_row();
+    let end = cursor.top.saturating_add(r.height as usize).min(len);
+    for (row, i) in (cursor.top..end).enumerate() {
+        let y = r.y + row as u16;
+        if Some(i) == header {
+            catalog_header(buf, Rect::new(r.x, y, r.width, 1), &c, s);
+            continue;
+        }
+        if i == cursor.selected {
+            buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(SELECTED_BG));
+        }
+        let song = s.song_at(i);
+        let mark = song.filter(|s| is_current(s, i, current, state)).map(|_| state);
+        song_row(buf, &c, r.x, y, song, mark);
+    }
+    scrollbar(buf, r, len, cursor.top);
+}
+
+/// The Apple Music section's header: its title, then how the search stands (searching, the
+/// short reason it failed, or how many songs it found), then a rule to the right edge.
+fn catalog_header(buf: &mut Buffer, r: Rect, c: &SongCols, s: &SearchState) {
+    let right = r.right().saturating_sub(1);
+    let title = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let mut x = put(buf, c.title.0, r.y, "Apple Music", right.saturating_sub(c.title.0), title);
+    let mut found = StackStr::new();
+    let (note, style) = match &s.catalog.state {
+        CatalogState::Off => ("", Style::new()),
+        CatalogState::Pending => ("Searching Apple Music...", Style::new().fg(MUTED)),
+        CatalogState::Failed(why) => (why.as_str(), Style::new().fg(WARN)),
+        CatalogState::Ready => {
+            let _ = match (s.catalog.songs.len(), s.catalog.found()) {
+                (_, 0) => write!(found, "no matches"),
+                (0, _) => write!(found, "every match is in your library"),
+                (1, _) => write!(found, "1 more song"),
+                (n, _) => write!(found, "{n} more songs"),
+            };
+            (found.as_str(), Style::new().fg(MUTED))
+        }
+    };
+    if !note.is_empty() {
+        x = put(buf, x + 2, r.y, note, right.saturating_sub(x + 2), style);
+    }
+    if right > x + 2 {
+        hline(buf, x + 1, r.y, right - x - 1, "─", Style::new().fg(DIM));
+    }
 }
 
 type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>);

@@ -83,11 +83,17 @@ pub fn run_headless<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: Optio
 }
 
 /// [`run_headless`] that also keeps the Windows media overlay (and so the media keys) in step:
-/// with no terminal, the keyboard's media keys are the only local control.
+/// with no terminal, the keyboard's media keys are the only local control. They start with the
+/// first song (see [`crate::media_keys::LazyMediaKeys`]), so a headless player started to answer
+/// a player request such as what is playing or the queue, with nothing playing, registers no
+/// media session. There is no status line here for a failure (a failed start, or SMTC not coming
+/// up afterwards): whoever makes `media_keys` reports it, as
+/// [`LazyMediaKeys::logging`](crate::media_keys::LazyMediaKeys::logging) does for
+/// `am --headless`.
 pub fn run_headless_with<C: Catalog, E: EngineLink>(
     mut app: App<C, E>,
     state_path: Option<&Path>,
-    media_keys: Option<&crate::media_keys::MediaKeys>,
+    media_keys: Option<&mut crate::media_keys::LazyMediaKeys>,
 ) -> Result<()> {
     let wiring = wire(&mut app);
     let result = headless_loop(&mut app, &wiring, state_path, IDLE_EXIT, media_keys).map(|_| ());
@@ -103,7 +109,7 @@ fn headless_loop<C: Catalog, E: EngineLink>(
     w: &Wiring,
     state_path: Option<&Path>,
     idle_exit: Duration,
-    media_keys: Option<&crate::media_keys::MediaKeys>,
+    mut media_keys: Option<&mut crate::media_keys::LazyMediaKeys>,
 ) -> Result<LoopStats> {
     let mut stats = LoopStats { wakes: 0, ticks: 0, saves: 0, exit: Exit::Quit };
     let mut on_disk = app.saved();
@@ -116,8 +122,11 @@ fn headless_loop<C: Catalog, E: EngineLink>(
         app.poll_engine();
         app.poll_inbox();
         app.prepare();
-        if let Some(keys) = media_keys {
-            keys.update(app.now_playing().as_ref());
+        // After everything that can change what plays, so a change reaches the overlay in the
+        // pass that made it (the loop may sleep until the idle exit after this pass). A failure
+        // is reported by whoever made the media keys (see run_headless_with).
+        if let Some(keys) = media_keys.as_deref_mut() {
+            let _ = keys.update(app.now_playing().as_ref());
         }
         // Nothing is drawn: the dirty flag is only reset.
         let _ = app.take_dirty();
@@ -374,5 +383,87 @@ mod tests {
         assert_eq!(paused, ControlResponse::Ok);
         assert_eq!(stats.exit, Exit::Idle);
         assert_eq!(app.queue().len(), 50_000);
+    }
+
+    /// am-mcp drives the headless loop: an idle spell, then Play, Next and Pause, each answered
+    /// before the next, then the idle exit. Nothing else wakes the loop before the idle exit (the
+    /// engine link can wake it, a loading or paused song does not tick, and the exit is further
+    /// off than the client waits). With media keys, the client also checks after each answer that
+    /// the overlay got the change before the loop slept again. Returns the loop's stats, the
+    /// starts of the media keys and what reached the overlay.
+    fn remote_session(with_keys: bool) -> (LoopStats, u64, Vec<Option<crate::media_keys::Shown>>) {
+        use std::sync::atomic::AtomicU64;
+        let songs = (0..10)
+            .map(|i| Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() })
+            .collect();
+        let mut app = App::new(FakeCatalog::new(songs), WakingEngine::default(), Saved::default());
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let w = wire(&mut app);
+        assert!(w.engine_wakes);
+        let starts = Arc::new(AtomicU64::new(0));
+        let (keys, forwards) = crate::media_keys::MediaKeys::detached();
+        let mut lazy = {
+            let starts = starts.clone();
+            crate::media_keys::LazyMediaKeys::new(move || {
+                starts.fetch_add(1, Ordering::Relaxed);
+                Ok(keys)
+            })
+        };
+        /// Pauses the player if the client fails an assertion: a loading song never idles out,
+        /// and the loop would wait for good.
+        struct PauseIfPanicking(Notifier);
+        impl Drop for PauseIfPanicking {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let (reply, _) = mpsc::channel();
+                    self.0.send(Update::Control { request: ControlRequest::Pause, reply });
+                }
+            }
+        }
+        let client = {
+            let starts = starts.clone();
+            std::thread::spawn(move || {
+                let _pause = PauseIfPanicking(n.clone());
+                let mut shown = Vec::new();
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(starts.load(Ordering::Relaxed), 0, "nothing in the player: no media session");
+                let play = ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 };
+                for request in [play, ControlRequest::Next, ControlRequest::Pause] {
+                    assert_eq!(ask(&n, request), ControlResponse::Ok);
+                    if with_keys {
+                        // Well before the idle exit, the only later pass: a forward left for a
+                        // later pass would not come in time.
+                        shown.push(forwards.recv_timeout(Duration::from_millis(300)).expect("forwarded by the pass that made the change"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                (shown, forwards)
+            })
+        };
+        let idle_exit = Duration::from_millis(700);
+        let t = Instant::now();
+        let stats = headless_loop(&mut app, &w, None, idle_exit, with_keys.then_some(&mut lazy)).unwrap();
+        let took = t.elapsed();
+        let (mut shown, forwards) = client.join().expect("the client's checks passed");
+        // Whatever reached the overlay after the last change: the idle spell and the exit.
+        shown.extend(forwards.try_iter());
+        assert_eq!(stats.exit, Exit::Idle);
+        // 200 + 3 x 50 ms of requests, then the idle limit after the pause, plus the work.
+        assert!(took >= Duration::from_millis(300) + idle_exit && took < Duration::from_millis(350 + 300) + idle_exit, "{took:?}");
+        (stats, starts.load(Ordering::Relaxed), shown)
+    }
+
+    #[test]
+    fn media_keys_start_with_the_first_song_and_get_each_change_in_the_pass_that_made_it() {
+        use crate::media_keys::Status;
+        let (with, starts, shown) = remote_session(true);
+        let (without, _, _) = remote_session(false);
+        assert_eq!(starts, 1, "started once, by Play");
+        let seen: Vec<_> = shown.iter().map(|s| s.as_ref().map(|s| (s.title.as_str(), s.status))).collect();
+        assert_eq!(seen, [Some(("Song 000", Status::Playing)), Some(("Song 001", Status::Playing)), Some(("Song 001", Status::Paused))], "one forward per change, none while idle");
+        // The overlay costs the loop nothing: one wake per request, no timer.
+        assert_eq!((with.wakes, with.ticks), (3, 0), "{with:?}");
+        assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
     }
 }
