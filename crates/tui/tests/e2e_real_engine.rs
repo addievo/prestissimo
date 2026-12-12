@@ -7,7 +7,7 @@
 //!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
-use am_tui::app::PlayState;
+use am_tui::app::{CatalogState, PlayState};
 use am_tui::{App, ProcessEngine, Saved, View};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ fn pump<C: am_tui::Catalog, E: am_tui::EngineLink>(
     let t = Instant::now();
     while t.elapsed() < limit {
         app.poll_engine();
+        app.poll_inbox();
+        app.prepare();
         app.run_deferred();
         if done(app) {
             return Some(t.elapsed());
@@ -110,4 +112,61 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     press(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit());
     println!("total {} ms", launched.elapsed().as_millis());
+}
+
+#[test]
+#[ignore = "real engine, network, token and audio output: run by hand"]
+fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
+    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/am-engine.exe");
+    assert!(engine_exe.exists(), "build am-engine first: {}", engine_exe.display());
+    std::env::set_var("AM_ENGINE", &engine_exe);
+    let library = am_library::open(&am_library::default_path()).expect("library");
+    let (notifier, inbox) = am_tui::inbox();
+    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search });
+    app.set_inbox(inbox);
+    let online = am_tui::online::start(notifier);
+    app.set_catalog_search(move |q| {
+        let _ = online.send(q);
+    });
+    app.set_rows(40);
+    app.enable_auto_warm();
+    app.enable_highlight_prefetch();
+
+    // A piece unlikely to be in a personal library.
+    let query = "eine kleine nachtmusik allegro";
+    for c in query.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    let typed = Instant::now();
+    let answered = pump(&mut app, Duration::from_secs(20), |a| matches!(a.catalog_state(), CatalogState::Ready | CatalogState::Failed(_)))
+        .expect("the Apple Music section answered");
+    if let CatalogState::Failed(why) = app.catalog_state() {
+        panic!("catalogue search failed: {why}");
+    }
+    let library_hits = app.search_results().len();
+    let catalogue = app.catalog_results().to_vec();
+    assert!(!catalogue.is_empty(), "Apple Music found nothing for {query:?}");
+    println!(
+        "Apple Music section: {} songs {} ms after the last key (library: {library_hits} songs)",
+        catalogue.len(),
+        answered.as_millis()
+    );
+    let _ = typed;
+
+    // Down through the library results onto the first Apple Music song, rest a moment, Enter.
+    for _ in 0..library_hits {
+        press(&mut app, KeyCode::Down);
+    }
+    let _ = pump(&mut app, Duration::from_millis(1500), |_| false);
+    let t = Instant::now();
+    press(&mut app, KeyCode::Enter);
+    let played = pump(&mut app, Duration::from_secs(30), |a| a.player().state == PlayState::Playing)
+        .unwrap_or_else(|| panic!("the Apple Music song did not play: {:?}", app.status()));
+    let now = app.queue().current().and_then(|s| s.catalog_id.clone());
+    assert_eq!(now, catalogue[0].catalog_id, "the song under the cursor is the one that plays");
+    assert!(app.queue().len() >= catalogue.len(), "the rest of the section is queued after it");
+    let _ = t;
+    println!("Enter on an Apple Music song (cursor rested on it) -> playing: {} ms", played.as_millis());
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit());
 }

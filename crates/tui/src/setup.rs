@@ -203,7 +203,9 @@ impl std::fmt::Debug for Secret {
 /// and quotes or a semicolon around the value (common copy slips) are dropped. The message never
 /// contains any of the input.
 pub(crate) fn clean_token(input: &str) -> Result<&str, String> {
-    let mut t = input.trim();
+    // Windows PowerShell 5.1 with UTF-8 output encoding starts piped input with a byte order
+    // mark, which `trim` does not treat as space: `Get-Content token.txt | am setup --token-stdin`.
+    let mut t = input.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     if let Some(head) = t.get(..COOKIE_PREFIX.len()) {
         if head.eq_ignore_ascii_case(COOKIE_PREFIX) {
             t = t[COOKIE_PREFIX.len()..].trim_start();
@@ -2442,6 +2444,9 @@ mod tests {
         assert!(clean_token(&t[..100]).is_ok());
         assert!(clean_token(&"y".repeat(MAX_TOKEN_LEN)).is_ok());
         assert!(clean_token("").unwrap_err().contains("Nothing"));
+        // A byte order mark from a PowerShell pipe is dropped like surrounding space.
+        let token = "A".repeat(MIN_TOKEN_LEN) + "+/.=";
+        assert_eq!(clean_token(&format!("\u{feff}{token}\r\n")), Ok(token.as_str()));
         assert!(clean_token(&format!("{} {}", &t[..200], &t[200..])).unwrap_err().contains("spaces"));
     }
 
