@@ -605,6 +605,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.sign_in_open
     }
 
+    /// Catalogue albums for `query` arrived (SEARCH ALBUMS track fills it in).
+    fn set_catalog_albums(&mut self, query: String, albums: Vec<Album>) {
+        let _ = (query, albums);
+    }
+
+    /// A catalogue album's tracks arrived (SEARCH ALBUMS track fills it in).
+    fn set_catalog_album_tracks(&mut self, album_id: String, songs: Vec<Song>) {
+        let _ = (album_id, songs);
+    }
+
+    /// Autoplay's songs arrived (AUTOPLAY track fills it in).
+    fn set_autoplay_songs(&mut self, seed: String, songs: Vec<Song>) {
+        let _ = (seed, songs);
+    }
+
     /// Apple's sign-in window closed: signed in, the song that stopped for it plays on.
     fn sign_in_finished(&mut self, finished: crate::signin::Finished) {
         use crate::signin::Finished;
@@ -722,6 +737,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::CatalogResults { query, songs } => self.set_catalog_results(query, songs),
                 crate::inbox::Update::CatalogFailed { query, message } => self.catalog_search_failed(query, message),
                 crate::inbox::Update::SignInFinished(f) => self.sign_in_finished(f),
+                crate::inbox::Update::CatalogAlbums { query, albums } => self.set_catalog_albums(query, albums),
+                crate::inbox::Update::CatalogAlbumTracks { album_id, songs } => self.set_catalog_album_tracks(album_id, songs),
+                crate::inbox::Update::AutoplaySongs { seed, songs } => self.set_autoplay_songs(seed, songs),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);

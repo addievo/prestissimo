@@ -22,6 +22,14 @@ pub enum Update {
     CatalogResults { query: String, songs: Vec<prestissimo_apple::Song> },
     /// The catalogue search for `query` failed (offline, throttled); the message is short.
     CatalogFailed { query: String, message: String },
+    /// Apple Music catalogue albums for a search query (SEARCH ALBUMS track).
+    CatalogAlbums { query: String, albums: Vec<prestissimo_apple::Album> },
+    /// The tracks of an Apple Music catalogue album the user opened from search (SEARCH ALBUMS
+    /// track); `album_id` is its catalogue id. Empty when it could not be loaded.
+    CatalogAlbumTracks { album_id: String, songs: Vec<prestissimo_apple::Song> },
+    /// Songs Autoplay found to follow the queue when it runs out, seeded by the catalogue song
+    /// `seed` (AUTOPLAY track). Empty when nothing could be found.
+    AutoplaySongs { seed: String, songs: Vec<prestissimo_apple::Song> },
     /// Apple's sign-in window closed (see [`crate::signin`]).
     SignInFinished(crate::signin::Finished),
     /// A media key or the Windows media overlay (System Media Transport Controls).
