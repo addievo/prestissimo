@@ -22,6 +22,10 @@ pub enum Command {
     /// Warm these songs (stream lookup, license, first audio bytes) so playing them is instant.
     /// Replaces the previous prefetch set.
     Prefetch { catalog_ids: Vec<String> },
+    /// Get ready without a sound: prepare this song and run its protected pipeline for a moment
+    /// at volume 0, so Windows' one-time protected-path warm-up (seconds, once per engine
+    /// process) is paid before the first real Play. A Play that arrives meanwhile takes over.
+    Warm { catalog_id: String },
     /// Exit now.
     Shutdown,
 }
@@ -45,6 +49,8 @@ pub enum Event {
     Error { catalog_id: Option<String>, message: String },
     /// The engine is exiting (idle timeout or Shutdown).
     Exiting { reason: String },
+    /// Warm-up done: the next Play needs no protected-path warm-up. `ms` since the Warm command.
+    Warmed { catalog_id: String, ms: u64 },
 }
 
 /// One protocol line (no trailing newline).
@@ -69,5 +75,9 @@ mod tests {
         let e = Event::Position { catalog_id: "1".into(), position: 1.5, duration: 200.0 };
         assert_eq!(decode::<Event>(&encode(&e)).unwrap(), e);
         assert!(decode::<Command>(r#"{"cmd":"explode"}"#).is_err());
+        let w = Command::Warm { catalog_id: "7".into() };
+        assert_eq!(encode(&w), r#"{"cmd":"warm","catalog_id":"7"}"#);
+        let d = Event::Warmed { catalog_id: "7".into(), ms: 3100 };
+        assert_eq!(decode::<Event>(&encode(&d)).unwrap(), d);
     }
 }

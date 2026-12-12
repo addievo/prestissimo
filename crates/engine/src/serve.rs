@@ -9,8 +9,13 @@
 //! preload, so skipping to it is just "start", and when a track ends the engine starts it at
 //! once without waiting for the TUI (near-gapless).
 //!
-//! The process exits after `AM_ENGINE_IDLE_SECS` (default 20) with nothing playing: Windows'
-//! PlayReady stack keeps a display-polling watchdog thread alive for as long as it lives.
+//! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
+//! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
+//! stays with the process, so the first real Play skips it.
+//!
+//! The process exits after `AM_ENGINE_IDLE_SECS` (default 600) with nothing playing: Windows'
+//! PlayReady stack keeps a display-polling watchdog thread alive for as long as it lives, and
+//! staying alive is what keeps the engine warm. The TUI warms a new engine on the next key.
 
 use crate::apple::Client;
 use crate::drm::Drm;
@@ -28,7 +33,8 @@ use std::time::{Duration, Instant};
 /// Prepared tracks older than this are dropped (Apple asks for license renewal after ~13 min).
 const PREPARED_TTL: Duration = Duration::from_secs(600);
 const MAX_PREFETCH_WORKERS: usize = 3;
-const POSITION_EVERY: Duration = Duration::from_millis(250);
+/// Position report cadence while playing; `AM_POSITION_MS` overrides it (benchmarks use 10).
+const POSITION_EVERY_DEFAULT_MS: u64 = 250;
 const DEVICE_RECHECK: Duration = Duration::from_secs(2);
 /// A Play for the track the engine just advanced to by itself is the TUI's own auto-advance
 /// arriving late: it is not a restart.
@@ -77,9 +83,12 @@ pub fn serve() -> Result<()> {
     let drm = Arc::new(Drm::open()?);
     out.emit(Event::Ready { startup_ms: t0.elapsed().as_millis() as u64 });
     let idle_limit = Duration::from_secs(
-        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
+        std::env::var("AM_ENGINE_IDLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(600),
     );
 
+    let position_every = Duration::from_millis(
+        std::env::var("AM_POSITION_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(POSITION_EVERY_DEFAULT_MS).max(5),
+    );
     let (tx, rx) = mpsc::channel::<Msg>();
     {
         let tx = tx.clone();
@@ -136,6 +145,11 @@ pub fn serve() -> Result<()> {
     let mut play_asked = Instant::now();
     let mut auto_advanced: Option<(String, Instant)> = None;
     let mut failed: HashMap<String, Instant> = HashMap::new();
+    // Warm-up: the song being warmed (and when it was asked for), its silent pipeline, and
+    // whether this process is warm already.
+    let mut warming: Option<(String, Instant)> = None;
+    let mut warm_track: Option<Track> = None;
+    let mut warm = false;
 
     loop {
         // Sleep until a message, the next position report, a device re-check or the idle exit.
@@ -159,6 +173,11 @@ pub fn serve() -> Result<()> {
                 last_active = Instant::now();
                 match cmd {
                     Command::Play { catalog_id, position } => {
+                        // A real Play takes over from a warm-up (its pipeline warms the path too).
+                        if let Some(w) = warm_track.take() {
+                            retire(w);
+                        }
+                        warming = None;
                         let position = position.unwrap_or(0.0).max(0.0);
                         let just_advanced = auto_advanced
                             .as_ref()
@@ -245,9 +264,20 @@ pub fn serve() -> Result<()> {
                             next = None; // the queue changed: the pre-built track is no longer next
                         }
                     }
+                    Command::Warm { catalog_id } => {
+                        if warm {
+                            out.emit(Event::Warmed { catalog_id, ms: 0 });
+                        } else if warming.is_none() && track.is_none() && pending.is_none() {
+                            if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
+                                inflight.insert(catalog_id.clone());
+                                spawn_prepare(catalog_id.clone(), 0.0);
+                            }
+                            warming = Some((catalog_id, Instant::now()));
+                        }
+                    }
                     Command::Shutdown => {
                         out.emit(Event::Exiting { reason: "shutdown".into() });
-                        drop((track, next));
+                        drop((track, next, warm_track));
                         out.close(Duration::from_millis(500));
                         return Ok(());
                     }
@@ -276,6 +306,44 @@ pub fn serve() -> Result<()> {
                 }
             }
             Some(Msg::Wake) | None => {}
+        }
+
+        // Warm-up: once its song is prepared, play it for a moment at volume 0.
+        if warm_track.is_none() && track.is_none() && pending.is_none() {
+            if let Some((id, _)) = warming.as_ref().filter(|(id, _)| prepared.contains_key(id)) {
+                if meter::output_available() {
+                    let prep = prepared.remove(id).expect("checked above");
+                    match Track::start(&client, &drm, prep, 0.0, 0.0, true, Some(waker.clone())) {
+                        Ok(t) => warm_track = Some(t),
+                        Err(e) => {
+                            eprintln!("warm-up failed to start: {e:#}");
+                            warming = None;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(w) = warm_track.as_mut() {
+            for e in w.poll() {
+                match e {
+                    TrackEvent::Playing { .. } => {
+                        warm = true;
+                        if let Some((id, asked)) = warming.take() {
+                            out.emit(Event::Warmed { catalog_id: id, ms: asked.elapsed().as_millis() as u64 });
+                        }
+                    }
+                    TrackEvent::Error(m) => {
+                        eprintln!("warm-up failed: {m}");
+                        warming = None;
+                    }
+                    _ => {}
+                }
+            }
+            if warm || warming.is_none() {
+                if let Some(w) = warm_track.take() {
+                    retire(w);
+                }
+            }
         }
 
         // Start a pending play once its track is prepared and there is somewhere to play it.
@@ -355,7 +423,7 @@ pub fn serve() -> Result<()> {
             last_active = Instant::now();
             if Instant::now() >= next_position {
                 out.emit(Event::Position { catalog_id: t.catalog_id.clone(), position: t.position(), duration: t.duration });
-                next_position = Instant::now() + POSITION_EVERY;
+                next_position = Instant::now() + position_every;
             }
         }
 
@@ -388,10 +456,10 @@ pub fn serve() -> Result<()> {
         }
 
         // Nothing playing for a while: exit, so the PlayReady watchdog goes with us.
-        let busy = playing || pending.is_some() || !inflight.is_empty();
+        let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some();
         if !busy && last_active.elapsed() >= idle_limit {
             out.emit(Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
-            drop((track, next));
+            drop((track, next, warm_track));
             out.close(Duration::from_millis(500));
             return Ok(());
         }

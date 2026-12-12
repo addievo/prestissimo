@@ -276,6 +276,9 @@ enum ListRef {
     Playlist,
 }
 
+/// A Warm is not re-sent sooner than this (the engine takes a few seconds to come up).
+pub const WARM_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct App<C, E> {
     catalog: C,
     engine: E,
@@ -309,6 +312,10 @@ pub struct App<C, E> {
     /// Starts a lyrics fetch off the UI thread; the result comes back through the inbox.
     lyrics_fetcher: Option<Box<dyn FnMut(String)>>,
     lyrics_requested: Option<String>,
+    /// Keep the engine warm: Warm it at startup and again on a key after it exited (off in tests,
+    /// where command sequences are asserted exactly; `main` turns it on).
+    auto_warm: bool,
+    last_warm: Option<Instant>,
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -340,12 +347,51 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             inbox: None,
             lyrics_fetcher: None,
             lyrics_requested: None,
+            auto_warm: false,
+            last_warm: None,
         };
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
         app.switch_view(saved.view);
         app.search.focused = app.view == View::Search;
         app
+    }
+
+    /// Keeps the engine warm from now on: warms it at once (Windows' protected-path warm-up takes
+    /// seconds and is paid once per engine process, silently, at volume 0), and again on the next
+    /// key after the engine exited.
+    pub fn enable_auto_warm(&mut self) {
+        self.auto_warm = true;
+        self.maybe_warm();
+    }
+
+    /// Warms a stopped engine, at most once per [`WARM_RETRY`].
+    fn maybe_warm(&mut self) {
+        if !self.auto_warm || self.player.engine_alive {
+            return;
+        }
+        if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
+            return;
+        }
+        if let Some(id) = self.warm_candidate() {
+            self.last_warm = Some(Instant::now());
+            if self.send(Command::Warm { catalog_id: id }) {
+                let generation = self.engine.generation();
+                if generation != self.engine_generation {
+                    // A fresh engine process: it has had no prefetch yet.
+                    self.engine_generation = generation;
+                    self.last_prefetch = None;
+                }
+            }
+        }
+    }
+
+    /// The song to warm with: the current one, else the first playable song in the library.
+    fn warm_candidate(&self) -> Option<String> {
+        if let Some(id) = self.current_id() {
+            return Some(id.to_string());
+        }
+        self.catalog.songs(0, 200).ok()?.into_iter().find_map(|s| s.catalog_id)
     }
 
     /// Background results arrive here (see [`crate::inbox`]).
@@ -546,6 +592,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     // ---- input ----
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.maybe_warm();
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -1213,6 +1260,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 return;
             }
             Event::Prefetched { .. } => return,
+            Event::Warmed { .. } => {
+                self.player.engine_alive = true;
+                return;
+            }
             // Events about a song we already moved away from are stale.
             Event::Loading { catalog_id } => {
                 if !self.reports_for(&catalog_id) {
@@ -2140,4 +2191,65 @@ mod tests {
         a.handle_key(KeyEvent::new(KeyCode::Char('@'), altgr));
         assert_eq!(a.search_query(), "@");
     }
+
+    fn warm(id: &str) -> Command {
+        Command::Warm { catalog_id: id.into() }
+    }
+
+    #[test]
+    fn auto_warm_is_off_unless_enabled() {
+        let mut a = app(5);
+        ch(&mut a, 'x');
+        key(&mut a, KeyCode::Down);
+        assert!(sent(&mut a).iter().all(|c| !matches!(c, Command::Warm { .. })));
+    }
+
+    #[test]
+    fn auto_warm_warms_at_once_with_the_first_playable_song() {
+        let songs = vec![song(0, false), song(1, true), song(2, true)];
+        let mut a = app_with(songs);
+        a.enable_auto_warm();
+        // Song 000 is not playable: the warm-up uses the first playable one.
+        assert_eq!(sent(&mut a), vec![warm("c1")]);
+        // Keys while the engine comes up do not warm it again.
+        ch(&mut a, 's');
+        key(&mut a, KeyCode::Down);
+        assert!(sent(&mut a).iter().all(|c| !matches!(c, Command::Warm { .. })));
+    }
+
+    #[test]
+    fn a_warmed_engine_is_alive_and_a_departed_one_is_warmed_again_on_the_next_key() {
+        let mut a = app(3);
+        a.enable_auto_warm();
+        assert_eq!(sent(&mut a), vec![warm("c0")]);
+        a.on_engine_event(Event::Ready { startup_ms: 1 });
+        a.on_engine_event(Event::Warmed { catalog_id: "c0".into(), ms: 3000 });
+        assert!(a.engine_alive());
+        ch(&mut a, 'x');
+        assert!(sent(&mut a).iter().all(|c| !matches!(c, Command::Warm { .. })), "alive and warm: nothing to do");
+        // The engine leaves after its idle time; long after the last warm, a key warms anew.
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        a.last_warm = Some(Instant::now() - WARM_RETRY - Duration::from_secs(1));
+        ch(&mut a, 'y');
+        assert!(sent(&mut a).contains(&warm("c0")));
+    }
+
+    #[test]
+    fn warming_prefers_the_current_song() {
+        let mut a = app(5);
+        key(&mut a, KeyCode::Char('2')); // the songs view
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter); // plays song 001
+        let current = cur(&a);
+        a.on_engine_event(Event::Playing { catalog_id: current.clone(), position: 0.0, duration: 200.0, first_audio_ms: Some(12) });
+        key(&mut a, KeyCode::Char(' ')); // pause
+        a.on_engine_event(Event::Paused { catalog_id: current.clone(), position: 1.0 });
+        // A paused song's engine idles out (the app does not restart it for a paused song).
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        assert!(!a.engine_alive());
+        sent(&mut a);
+        a.enable_auto_warm();
+        assert_eq!(sent(&mut a), vec![warm(&current)]);
+    }
 }
+

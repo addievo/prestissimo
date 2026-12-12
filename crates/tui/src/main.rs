@@ -37,6 +37,9 @@ fn main() -> anyhow::Result<()> {
     let (notifier, inbox) = inbox();
     let mut app = App::new(library, engine, am_tui::state::load(&state_path));
     app.set_inbox(inbox);
+    // Warm the engine right away, silently: Windows' protected playback path takes seconds to
+    // warm up the first time, and this pays that before the first Play instead of on it.
+    app.enable_auto_warm();
     if empty {
         app.set_status("Syncing your Apple Music library...");
     }

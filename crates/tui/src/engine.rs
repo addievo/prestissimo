@@ -295,7 +295,7 @@ impl ProcessEngine {
         ok
     }
 
-    /// Starts a fresh engine process that plays `play`. Returns at once: the process is started
+    /// Starts a fresh engine process whose first command is `play` (a Play or a Warm). Returns at once: the process is started
     /// on its own thread, and a failure to start it arrives as an `Error` event.
     fn start(&mut self, play: &Command) -> Result<()> {
         // Letting go of the old process closes its input: its thread reaps it (killing it if it
@@ -339,8 +339,9 @@ impl EngineLink for ProcessEngine {
             return Ok(());
         }
         match cmd {
-            // A stopped engine, or one that exited between our check and the write.
-            Command::Play { .. } => self.start(&cmd),
+            // A stopped engine, or one that exited between our check and the write: a Play
+            // starts it, and so does a Warm (getting it ready before the first Play).
+            Command::Play { .. } | Command::Warm { .. } => self.start(&cmd),
             // Nothing to pause, seek, warm or stop: the next Play starts from scratch.
             _ => Ok(()),
         }
