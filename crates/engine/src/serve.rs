@@ -33,6 +33,29 @@ const DEVICE_RECHECK: Duration = Duration::from_secs(2);
 /// A Play for the track the engine just advanced to by itself is the TUI's own auto-advance
 /// arriving late: it is not a restart.
 const AUTO_ADVANCE_GRACE: Duration = Duration::from_secs(3);
+/// A prefetch that failed (an id that is unavailable, a network error) is not retried for this
+/// long: without it a bad id in the wanted set was retried on every loop pass.
+const FAILED_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The wanted ids to start preparing now, in order: not prepared, not in flight, not playing or
+/// pre-built, not failed within [`FAILED_BACKOFF`], and only as many as free worker slots.
+fn to_prefetch<'a>(
+    wanted: &'a [String],
+    is_prepared: impl Fn(&str) -> bool,
+    inflight: &HashSet<String>,
+    live: &[&str],
+    failed: &HashMap<String, Instant>,
+    now: Instant,
+    max_workers: usize,
+) -> Vec<&'a String> {
+    let free = max_workers.saturating_sub(inflight.len());
+    wanted
+        .iter()
+        .filter(|id| !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()))
+        .filter(|id| failed.get(*id).is_none_or(|at| now.duration_since(*at) >= FAILED_BACKOFF))
+        .take(free)
+        .collect()
+}
 
 enum Msg {
     Cmd(Command),
@@ -112,6 +135,7 @@ pub fn serve() -> Result<()> {
     let mut announced_no_output = false;
     let mut play_asked = Instant::now();
     let mut auto_advanced: Option<(String, Instant)> = None;
+    let mut failed: HashMap<String, Instant> = HashMap::new();
 
     loop {
         // Sleep until a message, the next position report, a device re-check or the idle exit.
@@ -233,6 +257,7 @@ pub fn serve() -> Result<()> {
                 inflight.remove(&id);
                 match r {
                     Ok(p) => {
+                        failed.remove(&id);
                         eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
                         if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
                             out.emit(Event::Prefetched { catalog_id: id.clone() });
@@ -240,6 +265,7 @@ pub fn serve() -> Result<()> {
                         prepared.insert(id, p);
                     }
                     Err(e) => {
+                        failed.insert(id.clone(), Instant::now());
                         if pending.as_ref().is_some_and(|q| q.catalog_id == id) {
                             pending = None;
                             out.emit(Event::Error { catalog_id: Some(id), message: format!("{e:#}") });
@@ -335,15 +361,16 @@ pub fn serve() -> Result<()> {
 
         // Keep the wanted set warm, a few at a time, and drop stale preparations.
         prepared.retain(|_, p| p.prepared_at.elapsed() < PREPARED_TTL);
-        for id in &wanted {
-            if inflight.len() >= MAX_PREFETCH_WORKERS {
-                break;
-            }
-            let is_live = track.iter().chain(next.iter()).any(|t| &t.catalog_id == id);
-            if !prepared.contains_key(id) && !inflight.contains(id) && !is_live {
-                inflight.insert(id.clone());
-                spawn_prepare(id.clone(), 0.0);
-            }
+        failed.retain(|_, at| at.elapsed() < FAILED_BACKOFF);
+        let live: Vec<&str> = track.iter().chain(next.iter()).map(|t| t.catalog_id.as_str()).collect();
+        let start: Vec<String> =
+            to_prefetch(&wanted, |id| prepared.contains_key(id), &inflight, &live, &failed, Instant::now(), MAX_PREFETCH_WORKERS)
+                .into_iter()
+                .cloned()
+                .collect();
+        for id in start {
+            inflight.insert(id.clone());
+            spawn_prepare(id, 0.0);
         }
 
         // Pre-build the next track paused while one is playing.
@@ -368,5 +395,51 @@ pub fn serve() -> Result<()> {
             out.close(Duration::from_millis(500));
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_failed_id_is_not_retried_until_the_backoff_passes() {
+        let wanted = ids(&["bad", "good"]);
+        let now = Instant::now();
+        let mut failed = HashMap::new();
+        failed.insert("bad".to_string(), now);
+        let none = HashSet::new();
+        let pick = |at: Instant| -> Vec<String> {
+            to_prefetch(&wanted, |_| false, &none, &[], &failed, at, 3).into_iter().cloned().collect()
+        };
+        assert_eq!(pick(now), ids(&["good"]));
+        assert_eq!(pick(now + Duration::from_secs(59)), ids(&["good"]));
+        assert_eq!(pick(now + FAILED_BACKOFF), ids(&["bad", "good"]));
+    }
+
+    #[test]
+    fn prepared_inflight_and_live_ids_are_skipped_and_the_worker_cap_holds() {
+        let wanted = ids(&["a", "b", "c", "d", "e"]);
+        let inflight: HashSet<String> = ["b".to_string()].into();
+        let picked: Vec<String> = to_prefetch(
+            &wanted,
+            |id| id == "a",
+            &inflight,
+            &["c"],
+            &HashMap::new(),
+            Instant::now(),
+            3,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        // 3 workers, 1 busy: two slots, filled in order with the ids that still need work.
+        assert_eq!(picked, ids(&["d", "e"]));
+        let full: HashSet<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
+        assert!(to_prefetch(&wanted, |_| false, &full, &[], &HashMap::new(), Instant::now(), 3).is_empty());
     }
 }
