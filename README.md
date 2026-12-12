@@ -49,17 +49,22 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   for PlayReady costs about a third of a CPU core (on this NVIDIA setup), so it only runs while
   you are using the player.
 
-## Setup
+## Install
 
-Download the four programs and `install.ps1` from the latest release
-(https://github.com/addievo/prestissimo/releases) into one folder and run
-`powershell -ExecutionPolicy Bypass -File .\install.ps1` there, or build it yourself (needs Rust:
-rustup with the MSVC toolchain):
+One line in PowerShell (no admin):
+
+```powershell
+irm https://github.com/addievo/prestissimo/releases/latest/download/install.ps1 | iex
+```
+
+It downloads the latest release, checks it against its published SHA-256, installs it for your
+account and adds `prs` (and a Start menu entry). Then type `prs`.
+
+To build it yourself instead (needs Rust: rustup with the MSVC toolchain):
 
 ```powershell
 git clone https://github.com/addievo/prestissimo; cd prestissimo
 powershell -ExecutionPolicy Bypass -File .\install.ps1   # builds, installs, adds to PATH
-prs                                                      # or prestissimo: sign in, sync, play
 ```
 
 The first start opens Apple's own sign-in (music.apple.com, in a small window that only goes to
