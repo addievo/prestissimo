@@ -246,6 +246,21 @@ pub fn is_no_license(message: &str) -> bool {
     message.contains("0x8004B896")
 }
 
+/// What a listener should read for the Windows audio errors that have a plain cause; None for
+/// everything else (the message stays as it is).
+pub fn plain_error(message: &str) -> Option<&'static str> {
+    // MF_E_NO_AUDIO_PLAYBACK_DEVICE, MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED.
+    if message.contains("0xC00D36FA") {
+        Some("No speakers or headphones are connected. Plug some in (or wake a monitor with speakers) and play the song again.")
+    } else if message.contains("0xC00D36FB") {
+        Some("Another app has the speakers to itself. Close it (or turn off its exclusive mode) and play the song again.")
+    } else if message.contains("0x88890004") {
+        Some("The speakers or headphones were disconnected. Connect them and play the song again.")
+    } else {
+        None
+    }
+}
+
 /// Called (from a Media Foundation thread) whenever a track has engine events to poll.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -713,7 +728,7 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_gap, fetch_until, is_no_license, retry_pause, Download, Store, RETRY_PAUSE_MAX, TRIES_BEFORE_STALL};
+    use super::{at_gap, fetch_until, is_no_license, plain_error, retry_pause, Download, Store, RETRY_PAUSE_MAX, TRIES_BEFORE_STALL};
     use std::cell::Cell;
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -852,5 +867,11 @@ mod tests {
         assert!(is_no_license(r#"media engine error code 3 (Err(Error { code: HRESULT(0x8004B896), message: "" }))"#));
         assert!(!is_no_license(r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#));
         assert!(!is_no_license("media engine error unknown"));
+        let no_output = r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#;
+        assert!(plain_error(no_output).is_some_and(|m| m.starts_with("No speakers or headphones")));
+        assert!(plain_error("media engine error code 4 (HRESULT(0xC00D36FB))").is_some_and(|m| m.contains("Another app")));
+        assert!(plain_error("render failed: HRESULT(0x88890004)").is_some_and(|m| m.contains("disconnected")));
+        assert!(plain_error(r#"media engine error code 3 (HRESULT(0x8004B896))"#).is_none());
+        assert!(plain_error("anything else").is_none());
     }
 }

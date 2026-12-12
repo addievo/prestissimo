@@ -53,7 +53,13 @@ impl Outbox {
     }
 
     /// Queues an event for writing; never blocks on the reader.
-    pub fn emit(&self, ev: Event) {
+    pub fn emit(&self, mut ev: Event) {
+        if let Event::Error { message, .. } = &mut ev {
+            if let Some(plain) = crate::player::plain_error(message) {
+                eprintln!("{message}");
+                *message = plain.to_string();
+            }
+        }
         let (lock, cv) = &*self.shared;
         let mut p = lock.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(ev, Event::Position { .. }) {
