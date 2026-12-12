@@ -1,15 +1,15 @@
 //! The player end: one JSON line per [`ControlRequest`] over the control pipe of the running
-//! player (the `am` TUI, or `am --headless`), one [`ControlResponse`] line back.
+//! player (the `prestissimo` TUI, or `prestissimo --headless`), one [`ControlResponse`] line back.
 //!
 //! The connection is opened on the first request and kept. When no player is running, one is
-//! started (`am.exe --headless` next to this executable, or `AM_PLAYER`), detached, without a
+//! started (`prestissimo.exe --headless` next to this executable, or `PRESTISSIMO_PLAYER`), detached, without a
 //! window and without any of our handles, and the connection is retried for up to
 //! [`LAUNCH_WAIT`].
 //!
 //! The pipe is opened at the identification level only: whoever serves it can tell who we are,
 //! but can never act as us.
 
-use am_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::OsString;
 use std::fs::File;
@@ -29,6 +29,12 @@ const MAX_RESPONSE: u64 = 16 << 20;
 /// What the tools ask the player.
 pub trait Player: Send + Sync {
     fn request(&self, request: ControlRequest) -> Result<ControlResponse>;
+}
+
+impl<T: Player + ?Sized> Player for Box<T> {
+    fn request(&self, request: ControlRequest) -> Result<ControlResponse> {
+        (**self).request(request)
+    }
 }
 
 /// Starts a player; the client then waits for its pipe.
@@ -97,7 +103,7 @@ fn open(name: &str) -> std::io::Result<File> {
 impl PipeClient {
     /// The current user's player, started with [`launch_player`] when none is running.
     pub fn new() -> Self {
-        Self::with(am_protocol::control::pipe_name(), Box::new(launch_player), LAUNCH_WAIT)
+        Self::with(prestissimo_protocol::control::pipe_name(), Box::new(launch_player), LAUNCH_WAIT)
     }
 
     /// Any pipe name and launcher (tests).
@@ -174,27 +180,27 @@ impl Player for PipeClient {
     }
 }
 
-/// The player executable: `AM_PLAYER`, else `am.exe` next to this executable.
+/// The player executable: `PRESTISSIMO_PLAYER`, else `prestissimo.exe` next to this executable.
 pub fn player_path() -> Result<PathBuf> {
-    player_path_from(std::env::var_os("AM_PLAYER"), std::env::current_exe)
+    player_path_from(std::env::var_os("PRESTISSIMO_PLAYER"), std::env::current_exe)
 }
 
-/// [`player_path`] from the value of `AM_PLAYER` and the way to find this executable.
+/// [`player_path`] from the value of `PRESTISSIMO_PLAYER` and the way to find this executable.
 fn player_path_from(am_player: Option<OsString>, this_exe: impl FnOnce() -> std::io::Result<PathBuf>) -> Result<PathBuf> {
     match am_player {
         Some(p) if !p.is_empty() => Ok(PathBuf::from(p)),
-        _ => Ok(this_exe().context("locating am-mcp")?.with_file_name(format!("am{}", std::env::consts::EXE_SUFFIX))),
+        _ => Ok(this_exe().context("locating prestissimo-mcp")?.with_file_name(format!("prestissimo{}", std::env::consts::EXE_SUFFIX))),
     }
 }
 
-/// Starts `am --headless` detached: no window, no console of ours, its own process group, and
+/// Starts `prestissimo --headless` detached: no window, no console of ours, its own process group, and
 /// (when the job we run in allows it) outside our job, so the music outlives this MCP session.
 /// It inherits none of our handles: holding the stdio pipes our MCP client gave us would hide
 /// our exit from that client for as long as the player runs.
 pub fn launch_player() -> Result<()> {
     let program = player_path()?;
     if !program.is_file() {
-        bail!("the player {} is missing (set AM_PLAYER to the path of am.exe)", program.display());
+        bail!("the player {} is missing (set PRESTISSIMO_PLAYER to the path of prestissimo.exe)", program.display());
     }
     let dir = program.parent().filter(|d| !d.as_os_str().is_empty());
     spawn_detached(&program, &["--headless"], dir)
@@ -481,7 +487,7 @@ pub(crate) mod fake_server {
 
     pub fn unique_name() -> String {
         static N: AtomicUsize = AtomicUsize::new(0);
-        format!(r"\\.\pipe\am-mcp-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+        format!(r"\\.\pipe\prestissimo-mcp-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn instance(wide: &[u16]) -> File {
@@ -630,13 +636,14 @@ mod tests {
         let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
         assert!(err.contains("did not come up"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<()> { bail!("no am.exe") }), Duration::from_millis(300));
+        let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<()> { bail!("no prestissimo.exe") }), Duration::from_millis(300));
         let err = format!("{:#}", failing.request(ControlRequest::NowPlaying).unwrap_err());
-        assert!(err.contains("starting the player") && err.contains("no am.exe"), "{err}");
+        assert!(err.contains("starting the player") && err.contains("no prestissimo.exe"), "{err}");
     }
 
     #[test]
     fn a_burst_of_1000_requests_over_the_pipe_is_quick() {
+        let _budget = crate::budget_lock();
         let name = unique_name();
         start(&name, usize::MAX, ok);
         let client = PipeClient::with(name, never_launch(), Duration::from_secs(1));
@@ -671,14 +678,14 @@ mod tests {
 
     #[test]
     fn the_player_path_is_am_player_else_am_next_to_this_executable() {
-        let exe = || Ok(PathBuf::from(r"C:\tools\amtui\am-mcp.exe"));
-        let set = player_path_from(Some(r"D:\elsewhere\am.exe".into()), || -> std::io::Result<PathBuf> { panic!("not consulted") });
-        assert_eq!(set.unwrap(), PathBuf::from(r"D:\elsewhere\am.exe"));
-        let next_to_us = PathBuf::from(format!(r"C:\tools\amtui\am{}", std::env::consts::EXE_SUFFIX));
+        let exe = || Ok(PathBuf::from(r"C:\tools\prestissimo\prestissimo-mcp.exe"));
+        let set = player_path_from(Some(r"D:\elsewhere\prestissimo.exe".into()), || -> std::io::Result<PathBuf> { panic!("not consulted") });
+        assert_eq!(set.unwrap(), PathBuf::from(r"D:\elsewhere\prestissimo.exe"));
+        let next_to_us = PathBuf::from(format!(r"C:\tools\prestissimo\prestissimo{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(player_path_from(None, exe).unwrap(), next_to_us);
-        assert_eq!(player_path_from(Some(OsString::new()), exe).unwrap(), next_to_us, "an empty AM_PLAYER is unset");
+        assert_eq!(player_path_from(Some(OsString::new()), exe).unwrap(), next_to_us, "an empty PRESTISSIMO_PLAYER is unset");
         let lost = player_path_from(None, || Err(std::io::Error::other("gone")));
-        assert!(format!("{:#}", lost.unwrap_err()).contains("locating am-mcp"));
+        assert!(format!("{:#}", lost.unwrap_err()).contains("locating prestissimo-mcp"));
     }
 
     #[test]
@@ -767,7 +774,7 @@ mod tests {
     #[test]
     fn a_started_player_inherits_none_of_our_handles() {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
-        // An inheritable pipe, like the stdio pipes an MCP client starts am-mcp with.
+        // An inheritable pipe, like the stdio pipes an MCP client starts prestissimo-mcp with.
         let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
         let inheritable = win::SecurityAttributes { length: std::mem::size_of::<win::SecurityAttributes>() as u32, descriptor: std::ptr::null_mut(), inherit: 1 };
         // SAFETY: out pointers to locals; the handles are owned right after.

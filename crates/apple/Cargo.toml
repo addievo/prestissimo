@@ -1,7 +1,9 @@
 [package]
-name = "am-apple"
+name = "prestissimo-apple"
 edition.workspace = true
 version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow = "1"

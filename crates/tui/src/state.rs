@@ -1,5 +1,5 @@
-//! What survives between runs (volume and the last view) in `%APPDATA%\amtui\state.json`, and
-//! where amtui keeps its files.
+//! What survives between runs (volume and the last view) in `%APPDATA%\prestissimo\state.json`, and
+//! where prestissimo keeps its files.
 
 use crate::app::View;
 use anyhow::{Context, Result};
@@ -19,15 +19,15 @@ impl Default for Saved {
 }
 
 fn dir_from(var: &str) -> PathBuf {
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("amtui")
+    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("prestissimo")
 }
 
-/// `%APPDATA%\amtui`: roaming settings.
+/// `%APPDATA%\prestissimo`: roaming settings.
 pub fn config_dir() -> PathBuf {
     dir_from("APPDATA")
 }
 
-/// `%LOCALAPPDATA%\amtui`: logs and caches.
+/// `%LOCALAPPDATA%\prestissimo`: logs and caches.
 pub fn local_dir() -> PathBuf {
     dir_from("LOCALAPPDATA")
 }
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn round_trips_and_clamps_and_survives_garbage() {
-        let dir = std::env::temp_dir().join(format!("amtui-state-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-test-{}", std::process::id()));
         let path = dir.join("state.json");
         assert_eq!(load(&path), Saved::default(), "missing file gives defaults");
         let s = Saved { volume: 0.35, view: View::Albums };

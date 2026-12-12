@@ -7,12 +7,13 @@
 
 use crate::apple::Client;
 use crate::drm::{Drm, License};
+use crate::fatal::{check_token, Call};
 use crate::hls::{self, MediaPlaylist};
-use am_media::fmp4::{Output, SampleReader};
-use am_media::win::{playready, protected_source};
+use prestissimo_media::fmp4::{Output, SampleReader};
+use prestissimo_media::win::{playready, protected_source};
 use anyhow::{anyhow, Context, Result};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::BSTR;
@@ -25,6 +26,19 @@ const SEGMENTS_PER_FETCH: usize = 3;
 /// 4-minute jump that way).
 const SEEK_REFILL_OVER: f64 = 20.0;
 
+/// Pauses after the first, second and third failed try of a segment download; later pauses
+/// double from 4 s up to [`RETRY_PAUSE_MAX`]. Each try is bounded by the HTTP client's 30 s
+/// timeout.
+const QUICK_RETRY_PAUSES: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+const RETRY_PAUSE_MAX: Duration = Duration::from_secs(30);
+/// A download that failed this many tries in a row is stalled: the song stops with its error once
+/// playback reaches the audio still missing (see [`at_gap`]), and not before. Until then the
+/// audio already downloaded plays on and the download keeps trying, so a network drop shorter
+/// than what is buffered costs nothing.
+const TRIES_BEFORE_STALL: usize = 4;
+/// Playback this close to the end of the audio in the source is at the gap.
+const GAP_MARGIN: f64 = 0.5;
+
 /// A track's downloaded segment bytes (kept so a far seek can re-parse from its target) and the
 /// next segment whose samples go into the source. The streamer and seeks share it under one
 /// lock, so their pushes never interleave out of order.
@@ -32,12 +46,91 @@ struct Store {
     init: Vec<u8>,
     segs: Vec<Option<Arc<Vec<u8>>>>,
     next_push: usize,
+    /// The latest error of a download that keeps failing ([`TRIES_BEFORE_STALL`] tries in a row)
+    /// while the streamer keeps trying; cleared when a try works. [`Track::poll`] reports it once
+    /// playback reaches the gap.
+    stalled: Option<String>,
+    /// Set when the track is torn down: the streamer stops fetching.
+    closed: bool,
 }
 
-/// `AM_TRACE=1`: millisecond-stamped diagnostics on stderr (events, fetches, source queue).
+/// The [`Store`] of a track, and the signal that wakes a streamer pausing between tries when the
+/// track is torn down.
+struct Download {
+    store: Mutex<Store>,
+    closed: Condvar,
+}
+
+impl Download {
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_open(&self) -> bool {
+        !self.lock().closed
+    }
+
+    /// Waits `d`, or less when the track is torn down meanwhile: false once it is.
+    fn pause(&self, d: Duration) -> bool {
+        let st = self.lock();
+        let (st, _) = self.closed.wait_timeout_while(st, d, |s| !s.closed).unwrap_or_else(|e| e.into_inner());
+        !st.closed
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.closed.notify_all();
+    }
+}
+
+/// The pause after `failures` failed tries in a row: 0.5, 1 and 2 s, then 4, 8, 16 s and 30 s
+/// from then on.
+fn retry_pause(failures: usize) -> Duration {
+    match QUICK_RETRY_PAUSES.get(failures.saturating_sub(1)) {
+        Some(p) => *p,
+        None => {
+            let doublings = (failures - QUICK_RETRY_PAUSES.len()).min(16) as u32;
+            Duration::from_secs(2u64 << doublings).min(RETRY_PAUSE_MAX)
+        }
+    }
+}
+
+/// Runs `fetch` until it succeeds. After each failed try it pauses `pause_after(failures)`
+/// through `pause`, which returns false once nobody needs the result (the last error then comes
+/// back); from the `stall_after`-th failure in a row on, `stalled` hears each error.
+fn fetch_until<T>(
+    pause_after: impl Fn(usize) -> Duration,
+    stall_after: usize,
+    pause: impl Fn(Duration) -> bool,
+    mut stalled: impl FnMut(&anyhow::Error),
+    mut fetch: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let mut failures = 0;
+    loop {
+        let e = match fetch() {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        failures += 1;
+        if failures >= stall_after {
+            stalled(&e);
+        }
+        if !pause(pause_after(failures)) {
+            return Err(e);
+        }
+    }
+}
+
+/// Whether playback has reached the gap in a stalled download: it is at the end of the audio in
+/// the source (`audio_until` seconds into the song), or the media engine said it waits for data.
+fn at_gap(position: f64, audio_until: f64, waiting: bool) -> bool {
+    waiting || position + GAP_MARGIN >= audio_until
+}
+
+/// `PRESTISSIMO_TRACE=1`: millisecond-stamped diagnostics on stderr (events, fetches, source queue).
 pub fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AM_TRACE").is_some())
+    *ON.get_or_init(|| std::env::var_os("PRESTISSIMO_TRACE").is_some())
 }
 pub fn trace_ms() -> u128 {
     static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -89,7 +182,7 @@ unsafe impl Send for Prepared {}
 /// Stream lookup, license and the first audio bytes for one track, starting at `position` s.
 pub fn prepare(client: &Client, drm: &Drm, catalog_id: &str, position: f64) -> Result<Prepared> {
     let t0 = Instant::now();
-    let assets = client.web_playback(catalog_id)?;
+    let assets = client.web_playback(catalog_id).map_err(|e| check_token(e, Call::WebPlayback))?;
     let asset = ["ctrp256", "ctrp64"]
         .iter()
         .find_map(|f| assets.iter().find(|a| a.flavor.ends_with(f)))
@@ -165,11 +258,13 @@ pub struct Track {
     _license: License,
     pub(crate) _feed: protected_source::Feed,
     _streamer: JoinHandle<Result<()>>,
-    store: Arc<std::sync::Mutex<Store>>,
+    download: Arc<Download>,
     playlist: MediaPlaylist,
     track_id: u32,
     started_audio: bool,
     playing: bool,
+    /// The media engine said it waits for data, and has not played since.
+    waiting: bool,
 }
 
 impl Track {
@@ -216,6 +311,8 @@ impl Track {
         // Engine events go through a forwarder that also wakes the caller.
         let (etx, engine_events) = mpsc::channel::<(u32, usize, u32)>();
         let (ftx, events) = mpsc::channel();
+        // The streamer wakes the caller too, when it gives up on the rest of the song.
+        let stream_wake = wake.clone();
         std::thread::Builder::new().name("engine-events".into()).spawn(move || {
             for e in engine_events {
                 if ftx.send(e).is_err() {
@@ -247,9 +344,18 @@ impl Track {
         // segment for far seeks; samples go into the source while the feed is at this segment.
         let mut segs = vec![None; p.playlist.segments.len()];
         segs[p.start_segment] = Some(Arc::new(p.first.clone()));
-        let store = Arc::new(std::sync::Mutex::new(Store { init: p.init.clone(), segs, next_push: p.start_segment + 1 }));
+        let download = Arc::new(Download {
+            store: Mutex::new(Store {
+                init: p.init.clone(),
+                segs,
+                next_push: p.start_segment + 1,
+                stalled: None,
+                closed: false,
+            }),
+            closed: Condvar::new(),
+        });
         let streamer = {
-            let (client, feed, pl, store) = (client.cloned(), feed.clone(), p.playlist.clone(), store.clone());
+            let (client, feed, pl, dl) = (client.cloned(), feed.clone(), p.playlist.clone(), download.clone());
             let (track_id, mut i) = (track.id, p.start_segment + 1);
             std::thread::spawn(move || -> Result<()> {
                 // No client (a warm-up seed): nothing more to fetch.
@@ -258,11 +364,39 @@ impl Track {
                     return Ok(());
                 };
                 while i < pl.segments.len() {
+                    if !dl.is_open() {
+                        return Ok(()); // the track is gone: nobody needs the rest
+                    }
                     let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
                     trace!("fetch segments {i}..={last} begins");
-                    let bytes = client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1)?;
+                    // Tries until it works or the track is torn down; a stall is only noted here
+                    // (see TRIES_BEFORE_STALL), and the track reports it at the gap.
+                    let fetched = fetch_until(
+                        retry_pause,
+                        TRIES_BEFORE_STALL,
+                        |d| dl.pause(d),
+                        |e| {
+                            let first = {
+                                let mut st = dl.lock();
+                                let first = st.stalled.is_none();
+                                st.stalled = Some(format!("downloading the song failed: {e:#}"));
+                                first
+                            };
+                            if first {
+                                eprintln!("downloading segments {i}..={last} keeps failing (trying on): {e:#}");
+                                if let Some(w) = &stream_wake {
+                                    w();
+                                }
+                            }
+                        },
+                        || client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1),
+                    );
+                    let Ok(bytes) = fetched else {
+                        return Ok(()); // torn down while trying: nobody needs the rest
+                    };
                     let outs = reader.push(&bytes); // the streamer's reader keeps its sequential state
-                    let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = dl.lock();
+                    st.stalled = None;
                     for j in i..=last {
                         let from = (pl.segments[j].offset - pl.segments[i].offset) as usize;
                         let to = (from + pl.segments[j].len as usize).min(bytes.len());
@@ -299,11 +433,12 @@ impl Track {
             _license: p.license,
             _feed: feed,
             _streamer: streamer,
-            store,
+            download,
             playlist: p.playlist.clone(),
             track_id: track.id,
             started_audio: false,
             playing: autoplay,
+            waiting: false,
         })
     }
 
@@ -315,6 +450,7 @@ impl Track {
             let e = MF_MEDIA_ENGINE_EVENT(e as i32);
             if e == MF_MEDIA_ENGINE_EVENT_PLAYING {
                 self.playing = true;
+                self.waiting = false;
                 out.push(TrackEvent::Playing { first: !std::mem::replace(&mut self.started_audio, true) });
             } else if e == MF_MEDIA_ENGINE_EVENT_PAUSE {
                 self.playing = false;
@@ -323,6 +459,7 @@ impl Track {
                 self.playing = false;
                 out.push(TrackEvent::Ended);
             } else if e == MF_MEDIA_ENGINE_EVENT_WAITING {
+                self.waiting = true;
                 out.push(TrackEvent::Waiting);
             } else if e == MF_MEDIA_ENGINE_EVENT_ERROR {
                 self.playing = false;
@@ -332,6 +469,20 @@ impl Track {
                     .map(|m| unsafe { format!("code {} ({:?})", m.GetErrorCode(), m.GetExtendedErrorCode()) })
                     .unwrap_or_else(|| "unknown".into());
                 out.push(TrackEvent::Error(format!("media engine error {detail}")));
+            }
+        }
+        // The rest of the song keeps failing to download: once playback reaches the audio still
+        // missing it would wait there for good, so the song stops with the error then (and only
+        // then: what is downloaded plays to its end first, in case the download recovers).
+        let stalled = {
+            let st = self.download.lock();
+            st.stalled.clone().map(|m| (m, st.next_push))
+        };
+        if let Some((m, next_push)) = stalled {
+            if at_gap(self.position(), self.playlist.start_of(next_push), self.waiting) {
+                self.download.lock().stalled = None;
+                self.playing = false;
+                out.push(TrackEvent::Error(m));
             }
         }
         out
@@ -383,7 +534,7 @@ impl Track {
     fn refill_from(&self, target: f64) {
         let started = Instant::now();
         let k = self.playlist.segment_at(target);
-        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.download.lock();
         if st.segs.get(k).is_none_or(|s| s.is_none()) {
             return;
         }
@@ -420,6 +571,8 @@ impl Track {
 
 impl Drop for Track {
     fn drop(&mut self) {
+        // The streamer stops, at once even while it pauses between tries.
+        self.download.close();
         // SAFETY: tearing down our own engine; the license drops after it.
         unsafe {
             let _ = self.engine.Pause();
@@ -488,7 +641,7 @@ pub fn retire(track: Track) {
     }
     let retiring = Retiring(track);
     let _ = std::thread::Builder::new().name("retire".into()).spawn(move || {
-        am_media::win::ensure_com();
+        prestissimo_media::win::ensure_com();
         let t = retiring.into_inner();
         let started = Instant::now();
         let id = t.catalog_id.clone();
@@ -560,7 +713,138 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_no_license;
+    use super::{at_gap, fetch_until, is_no_license, retry_pause, Download, Store, RETRY_PAUSE_MAX, TRIES_BEFORE_STALL};
+    use std::cell::Cell;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn download() -> Arc<Download> {
+        Arc::new(Download {
+            store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false }),
+            closed: Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn a_download_that_fails_for_a_while_recovers_and_the_song_plays_on() {
+        // The network is gone for 300 ms, then back: the download stalls (the track notes it,
+        // reporting it only should playback reach the gap) and then goes on by itself.
+        let schedule = |failures: usize| Duration::from_millis(10 << failures.min(3));
+        let tries = Cell::new(0);
+        let stalls = Cell::new(0);
+        let t = Instant::now();
+        let r = fetch_until(
+            schedule,
+            TRIES_BEFORE_STALL,
+            |d| {
+                std::thread::sleep(d);
+                true
+            },
+            |e| {
+                assert!(e.to_string().contains("no route"), "{e}");
+                stalls.set(stalls.get() + 1);
+            },
+            || {
+                tries.set(tries.get() + 1);
+                if t.elapsed() < Duration::from_millis(300) { anyhow::bail!("no route to host") } else { Ok(7) }
+            },
+        );
+        let took = t.elapsed();
+        assert_eq!(r.unwrap(), 7);
+        assert!(tries.get() > TRIES_BEFORE_STALL, "{} tries", tries.get());
+        assert_eq!(stalls.get(), tries.get() - TRIES_BEFORE_STALL, "every failure from the stall on is noted");
+        assert!(took < Duration::from_millis(300) + schedule(9) + Duration::from_millis(250), "recovered only after {took:?}");
+
+        // A success before the stall notes nothing.
+        let (tries, stalls) = (Cell::new(0), Cell::new(0));
+        let r = fetch_until(schedule, TRIES_BEFORE_STALL, |_| true, |_| stalls.set(stalls.get() + 1), || {
+            tries.set(tries.get() + 1);
+            if tries.get() < 2 { anyhow::bail!("blip") } else { Ok(8) }
+        });
+        assert_eq!((r.unwrap(), tries.get(), stalls.get()), (8, 2, 0));
+    }
+
+    #[test]
+    fn a_track_torn_down_stops_its_download_at_once() {
+        // Told while pausing an hour between tries: the pause ends within moments.
+        let dl = download();
+        let closer = {
+            let dl = dl.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                dl.close();
+            })
+        };
+        let t = Instant::now();
+        let tries = Cell::new(0);
+        let r: anyhow::Result<()> = fetch_until(|_| Duration::from_secs(3600), TRIES_BEFORE_STALL, |d| dl.pause(d), |_| {}, || {
+            tries.set(tries.get() + 1);
+            anyhow::bail!("offline")
+        });
+        closer.join().unwrap();
+        assert!(r.is_err());
+        assert_eq!(tries.get(), 1);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(!dl.is_open());
+        // Already torn down: no pause at all.
+        let t = Instant::now();
+        assert!(!dl.pause(Duration::from_secs(3600)));
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_song_stops_only_once_playback_reaches_the_missing_audio() {
+        // 60 s of audio in the source, the download stalled behind it.
+        assert!(!at_gap(10.0, 60.0, false), "buffered audio plays on");
+        assert!(!at_gap(59.0, 60.0, false));
+        assert!(at_gap(59.6, 60.0, false), "at the gap");
+        assert!(at_gap(61.0, 60.0, false), "a seek past the audio there is");
+        assert!(at_gap(12.0, 60.0, true), "the media engine waits for data");
+    }
+
+    #[test]
+    fn the_retry_pauses_are_quick_first_then_capped() {
+        let pauses: Vec<u64> = (1..=9).map(|n| retry_pause(n).as_millis() as u64).collect();
+        assert_eq!(pauses, vec![500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+        assert_eq!(retry_pause(usize::MAX), RETRY_PAUSE_MAX);
+    }
+
+    #[test]
+    fn budget_a_long_outage_costs_few_tries_and_is_noted_within_seconds() {
+        // Largest plausible input: the network gone for 90 minutes (a long mix played offline)
+        // with every try failing at once, on a virtual clock run against the wall clock.
+        let outage = Duration::from_secs(90 * 60);
+        let clock = Cell::new(Duration::ZERO);
+        let tries = Cell::new(0usize);
+        let stalled_at = Cell::new(None::<Duration>);
+        let t = Instant::now();
+        let r = fetch_until(
+            retry_pause,
+            TRIES_BEFORE_STALL,
+            |d| {
+                assert!(d <= RETRY_PAUSE_MAX);
+                clock.set(clock.get() + d);
+                true
+            },
+            |_| {
+                if stalled_at.get().is_none() {
+                    stalled_at.set(Some(clock.get()));
+                }
+            },
+            || {
+                tries.set(tries.get() + 1);
+                if clock.get() < outage { anyhow::bail!("no route to host") } else { Ok(()) }
+            },
+        );
+        let took = t.elapsed();
+        assert!(r.is_ok());
+        // Noted after the quick tries (3.5 s of pauses), so a song at the gap stops promptly.
+        assert_eq!(stalled_at.get(), Some(Duration::from_millis(3500)));
+        // At most one try per 30 s over the outage, plus the quick ones.
+        assert!(tries.get() <= (outage.as_secs() / 30) as usize + 15, "{} tries", tries.get());
+        assert!(clock.get() < outage + RETRY_PAUSE_MAX, "recovered {:?} after the outage", clock.get() - outage);
+        assert!(took < Duration::from_millis(100), "{took:?}");
+    }
 
     #[test]
     fn the_seed_warm_ups_expected_end_is_told_apart_from_real_failures() {

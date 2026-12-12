@@ -1,9 +1,9 @@
-//! The player am-mcp starts must hold none of am-mcp's handles. An MCP client learns that am-mcp
+//! The player prestissimo-mcp starts must hold none of prestissimo-mcp's handles. An MCP client learns that prestissimo-mcp
 //! has gone from the end of its stdout (and stderr); a player that inherited those pipes would
-//! keep them open, and hide am-mcp's exit, for as long as the music plays.
+//! keep them open, and hide prestissimo-mcp's exit, for as long as the music plays.
 //!
-//! The built am-mcp is started with stdio pipes, as a client starts it, and a playback tool makes
-//! it start a player: the `stand_in_player` example, which only stays alive. Then am-mcp's stdin
+//! The built prestissimo-mcp is started with stdio pipes, as a client starts it, and a playback tool makes
+//! it start a player: the `stand_in_player` example, which only stays alive. Then prestissimo-mcp's stdin
 //! is closed, and its stdout and stderr must end within a second of its exit while the stand-in
 //! runs on.
 
@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long after am-mcp exits its output may take to end.
+/// How long after prestissimo-mcp exits its output may take to end.
 const EOF_BUDGET: Duration = Duration::from_secs(1);
 
 #[link(name = "kernel32")]
@@ -62,7 +62,7 @@ impl Drop for StandIn {
     }
 }
 
-/// What the readers of am-mcp's output report.
+/// What the readers of prestissimo-mcp's output report.
 enum Out {
     Line(String),
     StdoutEnded(Instant),
@@ -70,26 +70,26 @@ enum Out {
 }
 
 #[test]
-fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
-    let am_mcp = PathBuf::from(env!("CARGO_BIN_EXE_am-mcp"));
-    let stand_in = am_mcp.parent().unwrap().join("examples").join(format!("stand_in_player{}", std::env::consts::EXE_SUFFIX));
+fn stdout_ends_when_the_mcp_server_exits_although_the_player_it_started_runs_on() {
+    let prestissimo_mcp = PathBuf::from(env!("CARGO_BIN_EXE_prestissimo-mcp"));
+    let stand_in = prestissimo_mcp.parent().unwrap().join("examples").join(format!("stand_in_player{}", std::env::consts::EXE_SUFFIX));
     assert!(stand_in.is_file(), "cargo test builds the stand_in_player example at {}", stand_in.display());
-    let dir = std::env::temp_dir().join(format!("am-mcp-detached-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("prestissimo-mcp-detached-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let pid_file = dir.join("player.pid");
 
-    let mut child = Command::new(&am_mcp)
-        .env("AM_PLAYER", &stand_in)
+    let mut child = Command::new(&prestissimo_mcp)
+        .env("PRESTISSIMO_PLAYER", &stand_in)
         // A control pipe name of its own, so no real player answers and one is started.
-        .env("USERNAME", format!("am-mcp-detached-test-{}", std::process::id()))
-        .env("AM_DEMO", "1")
-        .env("AM_STAND_IN_PID_FILE", &pid_file)
+        .env("USERNAME", format!("prestissimo-mcp-detached-test-{}", std::process::id()))
+        .env("PRESTISSIMO_DEMO", "1")
+        .env("PRESTISSIMO_STAND_IN_PID_FILE", &pid_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("starting am-mcp");
+        .expect("starting prestissimo-mcp");
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
@@ -113,7 +113,7 @@ fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
         let _ = stderr.read_to_end(&mut sink);
         let _ = tx.send(Out::StderrEnded(Instant::now()));
     });
-    // Owns stdin: dropping it closes am-mcp's input, as a client that goes away does.
+    // Owns stdin: dropping it closes prestissimo-mcp's input, as a client that goes away does.
     let mut send = move |v: Value| {
         let mut line = v.to_string();
         line.push('\n');
@@ -130,12 +130,12 @@ fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Out::Line(l)) if serde_json::from_str::<Value>(&l).is_ok_and(|v| v["id"] == json!(1)) => break,
             Ok(Out::Line(_)) => {}
-            Ok(_) => panic!("am-mcp ended its output before answering initialize"),
+            Ok(_) => panic!("prestissimo-mcp ended its output before answering initialize"),
             Err(e) => panic!("no initialize answer: {e}"),
         }
     }
     send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-    // A playback tool with no player running: am-mcp starts one.
+    // A playback tool with no player running: prestissimo-mcp starts one.
     send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "pause", "arguments": {} } }));
 
     // The stand-in is up once it has written its id.
@@ -144,12 +144,12 @@ fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
         if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
             break StandIn(pid);
         }
-        assert!(Instant::now() < deadline, "am-mcp did not start the player");
+        assert!(Instant::now() < deadline, "prestissimo-mcp did not start the player");
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(player.alive());
 
-    // The client goes: am-mcp exits (within its 1 s shutdown grace for the tool still waiting on
+    // The client goes: prestissimo-mcp exits (within its 1 s shutdown grace for the tool still waiting on
     // the pipe the stand-in never opens).
     drop(send);
     let closed = Instant::now();
@@ -160,12 +160,12 @@ fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("am-mcp did not exit when its stdin closed");
+            panic!("prestissimo-mcp did not exit when its stdin closed");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    eprintln!("am-mcp exited {:?} after its stdin closed", exited - closed);
+    eprintln!("prestissimo-mcp exited {:?} after its stdin closed", exited - closed);
     let (mut stdout_end, mut stderr_end) = (None, None);
     while stdout_end.is_none() || stderr_end.is_none() {
         match rx.recv_timeout((exited + EOF_BUDGET).saturating_duration_since(Instant::now())) {
@@ -178,9 +178,9 @@ fn stdout_ends_when_am_mcp_exits_although_the_player_it_started_runs_on() {
     let player_ran_on = player.alive();
     drop(player);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(player_ran_on, "the stand-in player was still running when am-mcp's output was checked");
+    assert!(player_ran_on, "the stand-in player was still running when prestissimo-mcp's output was checked");
     for (what, end) in [("stdout", stdout_end), ("stderr", stderr_end)] {
-        let end = end.unwrap_or_else(|| panic!("am-mcp's {what} did not end within {EOF_BUDGET:?} of its exit: the player holds it"));
-        assert!(end <= exited + EOF_BUDGET, "{what} ended {:?} after am-mcp exited", end.saturating_duration_since(exited));
+        let end = end.unwrap_or_else(|| panic!("prestissimo-mcp's {what} did not end within {EOF_BUDGET:?} of its exit: the player holds it"));
+        assert!(end <= exited + EOF_BUDGET, "{what} ended {:?} after prestissimo-mcp exited", end.saturating_duration_since(exited));
     }
 }

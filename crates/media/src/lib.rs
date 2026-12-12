@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Media plumbing for the player: fragmented MP4 parsing ([`fmp4`], [`cenc`]) and, on Windows,
 //! PlayReady plus a protected Media Foundation source ([`win`]).
 //!

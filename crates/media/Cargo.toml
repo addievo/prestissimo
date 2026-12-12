@@ -1,5 +1,5 @@
 [package]
-name = "am-media"
+name = "prestissimo-media"
 edition.workspace = true
 version.workspace = true
 license = "MPL-2.0"

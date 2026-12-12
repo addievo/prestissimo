@@ -1,16 +1,12 @@
-//! am-mcp: the amtui MCP server. AI clients (Claude Code, Codex, Claude Desktop) start it and
-//! talk MCP over its stdin and stdout; it drives the amtui player over the player's control pipe
-//! (starting `am --headless` when no player runs) and searches the local library and the Apple
+//! prestissimo-mcp: the prestissimo MCP server. AI clients (Claude Code, Codex, Claude Desktop) start it and
+//! talk MCP over its stdin and stdout; it drives the prestissimo player over the player's control pipe
+//! (starting `prestissimo --headless` when no player runs) and searches the local library and the Apple
 //! Music catalogue itself. See README.md for the tools and how to register it.
 //!
 //! Startup does nothing but the handshake: the player, the library and Apple Music are reached
 //! only when a tool needs them. stdout carries MCP only; nothing else is ever printed there.
 
-mod player;
-mod server;
-mod sources;
-mod tools;
-
+use prestissimo_mcp::server::AmServer;
 use rmcp::ServiceExt;
 use std::time::Duration;
 
@@ -24,12 +20,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve() -> anyhow::Result<()> {
-    let tools = tools::Tools::new(
-        player::PipeClient::new(),
-        sources::LocalLibrary::new(am_library::default_path()),
-        sources::AppleCatalogue::default(),
-    );
-    let service = server::AmServer::new(tools).serve(rmcp::transport::stdio()).await?;
+    let service = AmServer::real().serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }

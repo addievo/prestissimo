@@ -6,7 +6,7 @@
 //! loop pass ([`crate::App::poll_inbox`]).
 
 use crate::engine::Waker;
-use am_apple::LyricLine;
+use prestissimo_apple::LyricLine;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -19,13 +19,15 @@ pub enum Update {
     /// A status line message (sync progress, a background failure).
     Status(String),
     /// Apple Music catalogue songs for a search query (answer to the app's catalogue search).
-    CatalogResults { query: String, songs: Vec<am_apple::Song> },
+    CatalogResults { query: String, songs: Vec<prestissimo_apple::Song> },
     /// The catalogue search for `query` failed (offline, throttled); the message is short.
     CatalogFailed { query: String, message: String },
+    /// Apple's sign-in window closed (see [`crate::signin`]).
+    SignInFinished(crate::signin::Finished),
     /// A media key or the Windows media overlay (System Media Transport Controls).
     MediaKey(MediaKey),
-    /// A remote-control request (from am-mcp over the control pipe); the answer goes to `reply`.
-    Control { request: am_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<am_protocol::control::ControlResponse> },
+    /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
+    Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

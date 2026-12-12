@@ -1,4 +1,4 @@
-//! `am --headless`: the player without a terminal, for `am-mcp` when the TUI is not open. It is
+//! `prestissimo --headless`: the player without a terminal, for `prestissimo-mcp` when the TUI is not open. It is
 //! driven only through its inbox (remote control over [`crate::control`], plus background
 //! results) and the engine.
 //!
@@ -89,7 +89,7 @@ pub fn run_headless<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: Optio
 /// media session. There is no status line here for a failure (a failed start, or SMTC not coming
 /// up afterwards): whoever makes `media_keys` reports it, as
 /// [`LazyMediaKeys::logging`](crate::media_keys::LazyMediaKeys::logging) does for
-/// `am --headless`.
+/// `prestissimo --headless`.
 pub fn run_headless_with<C: Catalog, E: EngineLink>(
     mut app: App<C, E>,
     state_path: Option<&Path>,
@@ -210,9 +210,9 @@ mod tests {
     use crate::engine::RecordingEngine;
     use crate::inbox::{inbox, Notifier, Update};
     use crate::state::Saved;
-    use am_apple::Song;
-    use am_protocol::control::{ControlRequest, ControlResponse, SongInfo};
-    use am_protocol::{Command, Event};
+    use prestissimo_apple::Song;
+    use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+    use prestissimo_protocol::{Command, Event};
 
     fn app_with_inbox(songs: usize) -> (App<FakeCatalog, RecordingEngine>, Notifier) {
         let songs = (0..songs)
@@ -260,7 +260,7 @@ mod tests {
             answers.push(ask(&n, ControlRequest::NowPlaying));
             answers
         });
-        let dir = std::env::temp_dir().join(format!("amtui-headless-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prestissimo-headless-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
         let t = Instant::now();
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(app.queue().len(), 50_000);
     }
 
-    /// am-mcp drives the headless loop: an idle spell, then Play, Next and Pause, each answered
+    /// prestissimo-mcp drives the headless loop: an idle spell, then Play, Next and Pause, each answered
     /// before the next, then the idle exit. Nothing else wakes the loop before the idle exit (the
     /// engine link can wake it, a loading or paused song does not tick, and the exit is further
     /// off than the client waits). With media keys, the client also checks after each answer that

@@ -7,8 +7,8 @@ use crate::engine::EngineLink;
 use crate::queue::{Queue, Repeat};
 use crate::rng::Rng;
 use crate::state::Saved;
-use am_apple::{Album, LyricLine, Playlist, Song};
-use am_protocol::{Command, Event};
+use prestissimo_apple::{Album, LyricLine, Playlist, Song};
+use prestissimo_protocol::{Command, Event};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -382,6 +382,10 @@ pub struct Player {
     report_due: Option<Instant>,
     /// The last error the engine reported about the current song.
     last_error: Option<String>,
+    /// The engine reported that no song can play (a fatal error): until the user plays
+    /// something, nothing is sent by the app on its own (no warm-up, prefetch or restart), so a
+    /// refused token cannot turn into a restart loop or repeated requests to Apple.
+    halted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -406,8 +410,8 @@ enum ListRef {
 pub const WARM_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A library song as the control protocol carries it.
-pub fn song_info(s: &Song) -> am_protocol::control::SongInfo {
-    am_protocol::control::SongInfo {
+pub fn song_info(s: &Song) -> prestissimo_protocol::control::SongInfo {
+    prestissimo_protocol::control::SongInfo {
         catalog_id: s.catalog_id.clone(),
         name: s.name.clone(),
         artist: s.artist.clone(),
@@ -432,6 +436,9 @@ pub struct App<C, E> {
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
     pub(crate) status: Option<String>,
+    /// The status line holds a fatal engine error: background messages (a library sync, a
+    /// media-key problem) do not replace it; the user's next key, media key or command does.
+    status_sticky: bool,
     /// Visible list rows (from the terminal height).
     rows: usize,
     dirty: bool,
@@ -450,6 +457,12 @@ pub struct App<C, E> {
     lyrics_fetcher: Option<Box<dyn FnMut(String)>>,
     /// Asks for an Apple Music catalogue search (answered with Update::CatalogResults).
     catalog_search: Option<Box<dyn FnMut(String)>>,
+    /// Opens Apple's sign-in window (answered with Update::SignInFinished).
+    sign_in: Option<Box<dyn FnMut()>>,
+    /// A sign-in window this app asked for is open.
+    sign_in_open: bool,
+    /// The user closed the sign-in window unsigned: not opened again until their next play.
+    sign_in_declined: bool,
     lyrics_requested: Option<String>,
     /// Keep the engine warm: Warm it at startup and again on a key after it exited (off in tests,
     /// where command sequences are asserted exactly; `main` turns it on).
@@ -478,6 +491,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             show_lyrics: false,
             lyrics: None,
             status: None,
+            status_sticky: false,
             rows: 20,
             dirty: true,
             quit: false,
@@ -488,6 +502,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             inbox: None,
             lyrics_fetcher: None,
             catalog_search: None,
+            sign_in: None,
+            sign_in_open: false,
+            sign_in_declined: false,
             lyrics_requested: None,
             auto_warm: false,
             last_warm: None,
@@ -530,9 +547,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.list_song(list, i)?.catalog_id.clone()
     }
 
-    /// Warms a stopped engine, at most once per [`WARM_RETRY`].
+    /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
+    /// can play.
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
@@ -573,6 +591,50 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Where catalogue searches go: the search runs elsewhere (off this thread) and answers with
     /// [`crate::inbox::Update::CatalogResults`] or `CatalogFailed`. Without it, search covers the
     /// library only.
+    /// What opens Apple's sign-in window when the engine says the player is not signed in (no
+    /// token, or Apple refused it). The window runs elsewhere and answers with
+    /// [`crate::inbox::Update::SignInFinished`]. Without it the engine's message is shown instead.
+    pub fn set_sign_in(&mut self, open: impl FnMut() + 'static) {
+        self.sign_in = Some(Box::new(open));
+    }
+
+    /// Whether a sign-in window this app asked for is open.
+    pub fn sign_in_open(&self) -> bool {
+        self.sign_in_open
+    }
+
+    /// Apple's sign-in window closed: signed in, the song that stopped for it plays on.
+    fn sign_in_finished(&mut self, finished: crate::signin::Finished) {
+        use crate::signin::Finished;
+        self.sign_in_open = false;
+        self.dirty = true;
+        match finished {
+            Finished::SignedIn => {
+                self.sign_in_declined = false;
+                self.status = Some("Signed in to Apple Music.".into());
+                self.status_sticky = false;
+                if self.player.halted {
+                    if self.player.state == PlayState::Paused && self.queue.current().is_some() {
+                        // Space's path: plays the song on from where the sign-in stopped it.
+                        self.toggle_pause();
+                    } else {
+                        self.player.halted = false;
+                    }
+                }
+            }
+            Finished::Declined => {
+                self.sign_in_declined = true;
+                self.status = Some("Not signed in to Apple Music: play something to sign in.".into());
+                self.status_sticky = true;
+            }
+            Finished::Quiet => {}
+            Finished::Failed(why) => {
+                self.status = Some(why);
+                self.status_sticky = true;
+            }
+        }
+    }
+
     pub fn set_catalog_search(&mut self, search: impl FnMut(String) + 'static) {
         self.catalog_search = Some(Box::new(search));
         // A query already in the box gets its Apple Music section on the next pass.
@@ -651,12 +713,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             match u {
                 crate::inbox::Update::LibraryChanged(msg) => {
                     self.invalidate_library();
-                    self.set_status(msg);
+                    self.background_status(msg);
                 }
                 crate::inbox::Update::Lyrics { catalog_id, lines } => self.set_lyrics(catalog_id, lines),
-                crate::inbox::Update::Status(msg) => self.set_status(msg),
+                crate::inbox::Update::Status(msg) => self.background_status(msg),
                 crate::inbox::Update::CatalogResults { query, songs } => self.set_catalog_results(query, songs),
                 crate::inbox::Update::CatalogFailed { query, message } => self.catalog_search_failed(query, message),
+                crate::inbox::Update::SignInFinished(f) => self.sign_in_finished(f),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
@@ -674,7 +737,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// What is playing, for remote control and the Windows media overlay.
-    pub fn now_playing(&self) -> Option<am_protocol::control::NowPlaying> {
+    pub fn now_playing(&self) -> Option<prestissimo_protocol::control::NowPlaying> {
         let song = self.queue.current()?;
         let state = match self.player.state {
             PlayState::Playing => "playing",
@@ -682,7 +745,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             PlayState::Loading => "loading",
             PlayState::Stopped => "stopped",
         };
-        Some(am_protocol::control::NowPlaying {
+        Some(prestissimo_protocol::control::NowPlaying {
             song: song_info(song),
             state: state.into(),
             position: self.player.shown,
@@ -699,6 +762,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Like a key press: a long list still being queued is finished first, and the status
         // line makes way for whatever this key has to say.
         self.run_deferred();
+        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -746,7 +810,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// Answers a remote-control request (am-mcp over the control pipe, see [`crate::control`]).
+    /// Answers a remote-control request (prestissimo-mcp over the control pipe, see [`crate::control`]).
     /// Each command does what its key does; what it cannot do comes back as a short message.
     ///
     /// `Play { songs, start }` follows the protocol to the letter: the queue becomes every
@@ -755,8 +819,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// queue, so Previous goes back to them. (Enter on a list differs only there: its queue starts
     /// at the chosen row.) With shuffle on, the rest of the queue is shuffled behind the playing
     /// song, as the shuffle key does; turning shuffle off restores the list's order.
-    pub fn handle_control(&mut self, request: am_protocol::control::ControlRequest) -> am_protocol::control::ControlResponse {
-        use am_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
+    pub fn handle_control(&mut self, request: prestissimo_protocol::control::ControlRequest) -> prestissimo_protocol::control::ControlResponse {
+        use prestissimo_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
         // As before a key: a long list queued by Enter is completed first.
         self.run_deferred();
         match request {
@@ -766,6 +830,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         // A command clears the status line, as a key does, so an engine failure it causes is the
         // only "Engine:" message there afterwards.
+        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -822,7 +887,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// A control-protocol song as the queue holds it; None when it has no catalogue id to play.
-    fn control_song(info: am_protocol::control::SongInfo) -> Option<Arc<Song>> {
+    fn control_song(info: prestissimo_protocol::control::SongInfo) -> Option<Arc<Song>> {
         let catalog_id = info.catalog_id.filter(|id| !id.trim().is_empty())?;
         Some(Arc::new(Song {
             catalog_id: Some(catalog_id),
@@ -836,11 +901,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Play (see [`App::handle_control`]): the queue becomes every playable song given, in order,
     /// and `songs[start]` (or the next playable song after it) plays.
-    fn control_play(&mut self, songs: Vec<am_protocol::control::SongInfo>, start: usize) -> Result<(), String> {
+    fn control_play(&mut self, songs: Vec<prestissimo_protocol::control::SongInfo>, start: usize) -> Result<(), String> {
         if start >= songs.len() && !songs.is_empty() {
             return Err(format!("start {start} is past the end of the list ({} songs)", songs.len()));
         }
-        let playable = |s: &am_protocol::control::SongInfo| s.catalog_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+        let playable = |s: &prestissimo_protocol::control::SongInfo| s.catalog_id.as_deref().is_some_and(|id| !id.trim().is_empty());
         // The playing song's place in the queue: the playable songs before it.
         let before = songs[..start.min(songs.len())].iter().filter(|s| playable(s)).count();
         let Some(first) = songs.iter().skip(start).find(|s| playable(s)) else {
@@ -872,7 +937,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Enqueue: like `A` (after the current song) or `a` (at the end) on these songs.
-    fn control_enqueue(&mut self, songs: Vec<am_protocol::control::SongInfo>, next: bool) -> Result<(), String> {
+    fn control_enqueue(&mut self, songs: Vec<prestissimo_protocol::control::SongInfo>, next: bool) -> Result<(), String> {
         let songs: Vec<Arc<Song>> = songs.into_iter().filter_map(Self::control_song).collect();
         let what = match songs.as_slice() {
             [] => return Err("no playable songs".to_string()),
@@ -917,12 +982,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// The queue from the current song on (from the start when nothing is current), at most `limit`.
-    fn control_queue(&self, limit: usize) -> am_protocol::control::ControlResponse {
+    fn control_queue(&self, limit: usize) -> prestissimo_protocol::control::ControlResponse {
         let pos = self.queue.pos();
-        let songs: Vec<am_protocol::control::SongInfo> =
+        let songs: Vec<prestissimo_protocol::control::SongInfo> =
             self.queue.entries().get(pos.unwrap_or(0)..).unwrap_or_default().iter().take(limit).map(|e| song_info(&e.song)).collect();
         let current = (pos.is_some() && !songs.is_empty()).then_some(0);
-        am_protocol::control::ControlResponse::Queue { current, songs }
+        prestissimo_protocol::control::ControlResponse::Queue { current, songs }
     }
 
     /// Pins the shuffle order (tests).
@@ -992,7 +1057,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some(msg.into());
+        self.status_sticky = false;
         self.dirty = true;
+    }
+
+    /// A message from a background job: shown unless a fatal engine error holds the line.
+    fn background_status(&mut self, msg: String) {
+        if !self.status_sticky {
+            self.status = Some(msg);
+            self.dirty = true;
+        }
     }
 
     /// The library changed (a sync finished): reload lists when next shown.
@@ -1103,6 +1177,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         self.run_deferred();
+        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -1538,6 +1613,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if fresh {
             p.retried = false;
         }
+        // A Play while halted is the user's (the app makes no restart or advance of its own then,
+        // and the halted song's reports are stale): the app may act on its own again.
+        p.halted = false;
+        // The user's play may open the sign-in window again after they closed one.
+        self.sign_in_declined = false;
         if self.send(Command::Play { catalog_id, position: from }) {
             self.player.engine_alive = true;
             let generation = self.engine.generation();
@@ -1563,8 +1643,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Tells the engine which songs come next, when that set changed.
     fn update_prefetch(&mut self) {
-        if !self.player.engine_alive {
-            // A stopped engine would drop it; sent after the next Play instead.
+        if !self.player.engine_alive || self.player.halted {
+            // A stopped engine would drop it; sent after the next Play instead. A halted one
+            // cannot prepare anything (and would ask Apple in vain).
             return;
         }
         let mut ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
@@ -1910,7 +1991,43 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
             Event::NoOutputDevice => self.player.no_output = true,
-            Event::Error { catalog_id, message } => {
+            Event::Error { message, fatal: true, .. } => {
+                // No song can play (Apple refused the sign-in token, or PlayReady is missing),
+                // whichever song the engine found it out on. Playback stops where it is, the
+                // engine's words stay on the status line until the user acts, and nothing more
+                // goes to the engine by itself until the user plays something (see `halted`).
+                // Not signed in (no token, or Apple refused it): Apple's sign-in window opens by
+                // itself, once, unless the user just closed one (then their next play opens it).
+                let sign_in = prestissimo_protocol::needs_sign_in(&message) && self.sign_in.is_some();
+                self.status = Some(if !sign_in {
+                    message
+                } else if self.sign_in_open {
+                    "Apple Music needs you to sign in: Apple's sign-in window is open.".into()
+                } else if self.sign_in_declined {
+                    "Not signed in to Apple Music: play something to sign in.".into()
+                } else {
+                    self.sign_in_open = true;
+                    if let Some(open) = self.sign_in.as_mut() {
+                        open();
+                    }
+                    "Apple Music needs you to sign in: Apple's sign-in window is open.".into()
+                });
+                self.status_sticky = true;
+                self.last_prefetch = None;
+                let p = &mut self.player;
+                p.halted = true;
+                if matches!(p.state, PlayState::Loading | PlayState::Playing) {
+                    p.state = PlayState::Paused;
+                    p.position = p.shown;
+                }
+                p.at = None;
+                p.report_due = None;
+                p.last_error = None;
+                // The engine is going: its reports still in flight are stale (an Ended must not
+                // advance the queue), and Space plays the song again from where it stopped.
+                p.hold = Hold::Released;
+            }
+            Event::Error { catalog_id, message, .. } => {
                 if catalog_id.as_deref().is_some_and(|id| !self.is_current(id)) {
                     // A failed prefetch: the song gets another chance when it plays.
                     return;
@@ -1935,13 +2052,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let p = &mut self.player;
                 // Restart a song the engine was busy with when it went away (or that was idling
                 // out as we sent Play), but not one it fell silent on long ago: that song was
-                // already gone, and starting it now would surprise the listener.
+                // already gone, and starting it now would surprise the listener. An engine the
+                // link killed as hung went silent only a watchdog limit ago, mid-song: restarted
+                // too. Never after a fatal error: no song can play until the user acts.
                 let busy = match p.state {
                     PlayState::Loading => true,
-                    PlayState::Playing => p.at.is_some_and(|at| now.saturating_duration_since(at) < RETRY_WINDOW),
+                    PlayState::Playing => {
+                        reason == crate::engine::HUNG || p.at.is_some_and(|at| now.saturating_duration_since(at) < RETRY_WINDOW)
+                    }
                     _ => false,
                 };
-                if busy && !p.retried {
+                if busy && !p.retried && !p.halted {
                     let pos = p.shown;
                     p.retried = true;
                     self.start_current((pos > 0.5).then_some(pos), false);
@@ -2496,14 +2617,14 @@ mod tests {
         sent(&mut a);
 
         // A harmless error (a failed seek): positions keep coming, so it keeps playing.
-        a.on_engine_event_at(Event::Error { catalog_id: Some("c0".into()), message: "seek: busy".into() }, t0);
+        a.on_engine_event_at(Event::Error { catalog_id: Some("c0".into()), message: "seek: busy".into(), fatal: false }, t0);
         a.on_engine_event_at(Event::Position { catalog_id: "c0".into(), position: 42.25, duration: 200.0 }, at(250));
         a.on_tick(at(2000));
         assert_eq!(a.player().state, PlayState::Playing);
         a.on_engine_event_at(Event::Position { catalog_id: "c0".into(), position: 44.0, duration: 200.0 }, at(2000));
 
         // A media error drops the song: no Ended, no more positions.
-        a.on_engine_event_at(Event::Error { catalog_id: Some("c0".into()), message: "media engine error code 3".into() }, at(2000));
+        a.on_engine_event_at(Event::Error { catalog_id: Some("c0".into()), message: "media engine error code 3".into(), fatal: false }, at(2000));
         a.on_tick(at(2500));
         assert_eq!(a.player().state, PlayState::Playing, "not yet known whether it survived");
         a.on_tick(at(2000) + ERROR_GRACE);
@@ -2534,7 +2655,7 @@ mod tests {
         let t0 = Instant::now();
         a.on_engine_event_at(Event::Position { catalog_id: "c0".into(), position: 5.0, duration: 200.0 }, t0);
         a.on_engine_event_at(Event::Playing { catalog_id: "c0".into(), position: 5.0, duration: 200.0, first_audio_ms: None }, t0);
-        a.on_engine_event_at(Event::Error { catalog_id: None, message: "slow".into() }, t0);
+        a.on_engine_event_at(Event::Error { catalog_id: None, message: "slow".into(), fatal: false }, t0);
         a.on_tick(t0 + ERROR_GRACE);
         assert_eq!(a.player().hold, Hold::Lost);
         a.on_engine_event_at(Event::Position { catalog_id: "c0".into(), position: 6.5, duration: 200.0 }, t0 + ERROR_GRACE);
@@ -2669,9 +2790,9 @@ mod tests {
         a.on_engine_event(Event::Position { catalog_id: "c9".into(), position: 99.0, duration: 300.0 });
         assert_eq!(a.player().shown, 0.0);
         // A failed prefetch of another song does not disturb playback.
-        a.on_engine_event(Event::Error { catalog_id: Some("c2".into()), message: "nope".into() });
+        a.on_engine_event(Event::Error { catalog_id: Some("c2".into()), message: "nope".into(), fatal: false });
         assert_eq!(a.status(), None);
-        a.on_engine_event(Event::Error { catalog_id: Some("c0".into()), message: "license denied".into() });
+        a.on_engine_event(Event::Error { catalog_id: Some("c0".into()), message: "license denied".into(), fatal: false });
         assert!(a.status().unwrap().contains("license denied"));
     }
 
@@ -2907,7 +3028,7 @@ mod tests {
 
     mod remote_control {
         use super::*;
-        use am_protocol::control::{ControlRequest as Req, ControlResponse as Resp, SongInfo};
+        use prestissimo_protocol::control::{ControlRequest as Req, ControlResponse as Resp, SongInfo};
 
         fn info(i: usize, playable: bool) -> SongInfo {
             SongInfo {
@@ -3749,7 +3870,7 @@ mod tests {
             let before = asked.borrow().len();
             // A sync finished (the network is back): same query, but the failed search is asked
             // again and the section waits for it.
-            n.send(Update::LibraryChanged("Library up to date".into()));
+            n.send(crate::Update::LibraryChanged("Library up to date".into()));
             a.poll_inbox();
             a.prepare();
             assert_eq!(asked.borrow().len(), before + 1);
@@ -3810,6 +3931,301 @@ mod tests {
             assert_eq!(*asked.borrow(), ["so", "son", "song", "song 1"]);
             assert!(took < Duration::from_millis(20), "1,000 answers took {took:?}");
             assert!(nav < Duration::from_millis(100), "2,000 jumps took {nav:?}");
+        }
+    }
+
+    // ---- engine failures: fatal errors and hung engines ----
+
+    mod engine_failures {
+        use super::*;
+        use crate::engine::{HUNG, POSITION_LIMIT};
+
+        const REFUSED: &str = prestissimo_protocol::SIGN_IN_REFUSED;
+
+        #[test]
+        fn not_signed_in_opens_apples_window_once_and_a_sign_in_plays_the_song_on() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            let opened = Rc::new(Cell::new(0));
+            let mut a = live_app(10);
+            {
+                let opened = opened.clone();
+                a.set_sign_in(move || opened.set(opened.get() + 1));
+            }
+            play_songs_from(&mut a, 0);
+            sent(&mut a);
+            a.on_engine_event(Event::Loading { catalog_id: "c0".into() });
+            a.on_engine_event(fatal(REFUSED));
+            // The engine always exits after a fatal error.
+            a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
+            assert_eq!(opened.get(), 1, "the window opens by itself");
+            assert!(a.sign_in_open());
+            assert!(a.status().unwrap().contains("sign-in window is open"));
+            // The warm-up or a second failure while it is open does not open another.
+            a.on_engine_event(fatal(prestissimo_protocol::SIGN_IN_MISSING));
+            assert_eq!(opened.get(), 1);
+            let _ = sent(&mut a);
+            // Signed in: the song that stopped for it plays on.
+            a.sign_in_finished(crate::signin::Finished::SignedIn);
+            assert!(!a.sign_in_open());
+            assert_eq!(a.status(), Some("Signed in to Apple Music."));
+            assert!(sent(&mut a).iter().any(|c| matches!(c, Command::Play { .. })), "the song plays on");
+        }
+
+        #[test]
+        fn a_closed_sign_in_window_opens_again_only_on_the_users_next_play() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            let opened = Rc::new(Cell::new(0));
+            let mut a = live_app(10);
+            {
+                let opened = opened.clone();
+                a.set_sign_in(move || opened.set(opened.get() + 1));
+            }
+            a.on_engine_event(fatal(prestissimo_protocol::SIGN_IN_MISSING));
+            assert_eq!(opened.get(), 1);
+            a.sign_in_finished(crate::signin::Finished::Declined);
+            assert!(a.status().unwrap().contains("play something to sign in"));
+            // Another refusal (a background warm-up, say) stays quiet.
+            a.on_engine_event(fatal(REFUSED));
+            assert_eq!(opened.get(), 1, "no window storm after a decline");
+            // The user plays: the next refusal opens it again.
+            play_songs_from(&mut a, 0);
+            a.on_engine_event(fatal(REFUSED));
+            assert_eq!(opened.get(), 2);
+        }
+
+        #[test]
+        fn other_fatal_errors_never_open_the_sign_in_window() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            let opened = Rc::new(Cell::new(0));
+            let mut a = live_app(10);
+            {
+                let opened = opened.clone();
+                a.set_sign_in(move || opened.set(opened.get() + 1));
+            }
+            a.on_engine_event(fatal("PlayReady is not available on this PC"));
+            assert_eq!(opened.get(), 0);
+            assert_eq!(a.status(), Some("PlayReady is not available on this PC"));
+        }
+
+        fn fatal(message: &str) -> Event {
+            Event::Error { catalog_id: None, message: message.into(), fatal: true }
+        }
+
+        #[test]
+        fn background_messages_never_replace_a_fatal_error_until_the_user_acts() {
+            let (n, inbox) = crate::inbox::inbox();
+            let mut a = live_app(10);
+            a.set_inbox(inbox);
+            a.on_engine_event(fatal(REFUSED));
+            n.send(crate::Update::LibraryChanged("Library up to date".into()));
+            n.send(crate::Update::Status("Media keys are unavailable: x".into()));
+            a.poll_inbox();
+            assert_eq!(a.status(), Some(REFUSED), "the fatal message stays");
+            // The user acts: the line clears, and later background messages show again.
+            ch(&mut a, 'j');
+            assert_eq!(a.status(), None);
+            n.send(crate::Update::LibraryChanged("Library up to date".into()));
+            a.poll_inbox();
+            assert_eq!(a.status(), Some("Library up to date"));
+        }
+
+        /// An app as `main` runs it: warming the engine and prefetching the song under the
+        /// cursor, with the engine up.
+        fn live_app(n: usize) -> TestApp {
+            let mut a = app(n);
+            a.enable_auto_warm();
+            a.on_engine_event(Event::Ready { startup_ms: 1 });
+            a.enable_highlight_prefetch();
+            sent(&mut a);
+            a
+        }
+
+        /// What an app sends by itself while the user does nothing but look around: views,
+        /// cursor moves, ticks, a search, and long after the warm-up pause.
+        fn look_around(a: &mut TestApp) -> Vec<Command> {
+            let mut out = Vec::new();
+            for _ in 0..3 {
+                a.last_warm = None; // as if WARM_RETRY had passed
+                unfocus(a);
+                for code in [KeyCode::Char('2'), KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('3'), KeyCode::Char('4'), KeyCode::Char('2'), KeyCode::Char('k')] {
+                    key(a, code);
+                }
+                a.on_tick(Instant::now() + Duration::from_secs(60));
+                key(a, KeyCode::Char('/'));
+                typed(a, "song");
+                out.extend(sent(a));
+            }
+            out
+        }
+
+        #[test]
+        fn a_refused_token_stops_the_load_and_nothing_is_sent_until_the_user_plays() {
+            let mut a = live_app(5);
+            play_songs_from(&mut a, 0);
+            sent(&mut a);
+            a.on_engine_event(Event::Loading { catalog_id: "c0".into() });
+            a.on_engine_event(fatal(REFUSED));
+            assert_eq!(a.status(), Some(REFUSED));
+            assert_eq!(a.player().state, PlayState::Paused, "playback stops");
+            assert_eq!(a.player().shown, 0.0);
+            // The engine exits right after: no restart, though the song was loading.
+            a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
+            assert!(sent(&mut a).is_empty(), "a refused token must not restart the engine");
+            assert!(!a.engine_alive());
+            assert_eq!(a.status(), Some(REFUSED), "the message stays until the user acts");
+            // Stale reports about the song change nothing either (no advance on an Ended).
+            a.on_engine_event(Event::Ended { catalog_id: "c0".into() });
+            a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 3.0, duration: 200.0 });
+            assert_eq!(cur(&a), "c0");
+            assert_eq!(a.player().state, PlayState::Paused);
+            assert_eq!(a.status(), Some(REFUSED));
+            assert!(sent(&mut a).is_empty());
+
+            // No warm-up, no prefetch of the song under the cursor, whatever the user looks at.
+            assert_eq!(look_around(&mut a), Vec::<Command>::new());
+
+            // The user plays: that Play goes out (a fresh engine reads the token again), and the
+            // app may act on its own again afterwards.
+            unfocus(&mut a);
+            ch(&mut a, '5');
+            key(&mut a, KeyCode::Char('g'));
+            sent(&mut a);
+            ch(&mut a, ' ');
+            let cmds = sent(&mut a);
+            assert_eq!(cmds.first(), Some(&play("c0")), "{cmds:?}");
+            assert_eq!(a.player().state, PlayState::Loading);
+            // The app acts on its own again: an engine lost while loading is restarted.
+            a.on_engine_event(Event::Exiting { reason: "crash".into() });
+            assert_eq!(sent(&mut a).first(), Some(&play("c0")), "automatic restarts work again after the user's Play");
+        }
+
+        #[test]
+        fn a_fatal_error_while_playing_stops_there_and_space_plays_on_from_there() {
+            let mut a = live_app(5);
+            play_songs_from(&mut a, 0);
+            playing(&mut a, "c0", 40.0);
+            a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 42.0, duration: 200.0 });
+            sent(&mut a);
+            // Found out on another song's preparation: it still stops everything.
+            a.on_engine_event(Event::Error { catalog_id: Some("c2".into()), message: REFUSED.into(), fatal: true });
+            a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 403)".into() });
+            assert_eq!(a.player().state, PlayState::Paused);
+            assert_eq!(a.player().shown, 42.0);
+            assert!(!a.wants_tick(), "no 4 Hz timer once stopped");
+            assert_eq!(a.status(), Some(REFUSED));
+            a.on_tick(Instant::now() + Duration::from_secs(5));
+            assert_eq!(a.status(), Some(REFUSED), "the tick does not replace it");
+            assert_eq!(look_around(&mut a), Vec::<Command>::new());
+            // A media key is the user too: Play goes out, from where it stopped.
+            a.handle_media_key(crate::inbox::MediaKey::Play);
+            let cmds = sent(&mut a);
+            assert_eq!(cmds.first(), Some(&Command::Play { catalog_id: "c0".into(), position: Some(42.0) }), "{cmds:?}");
+        }
+
+        #[test]
+        fn a_refused_token_found_by_the_warm_up_never_warms_again_by_itself() {
+            let mut a = app(5);
+            a.enable_auto_warm();
+            assert_eq!(sent(&mut a), vec![warm("c0")]);
+            // A fresh engine reports the refused token at start-up, and exits.
+            a.on_engine_event(fatal(REFUSED));
+            a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
+            assert_eq!(a.player().state, PlayState::Stopped);
+            assert_eq!(a.status(), Some(REFUSED));
+            assert!(look_around(&mut a).is_empty(), "every warm-up would start an engine that asks Apple again");
+            // The link could not even start the engine: the same (prestissimo-engine missing, say).
+            let mut b = app(5);
+            b.enable_auto_warm();
+            sent(&mut b);
+            b.on_engine_event(fatal("starting the engine C:\\x\\prestissimo-engine.exe: program not found"));
+            b.on_engine_event(Event::Exiting { reason: "the engine did not start".into() });
+            assert!(look_around(&mut b).is_empty());
+        }
+
+        #[test]
+        fn an_error_about_one_song_halts_nothing() {
+            let mut a = live_app(5);
+            play_songs_from(&mut a, 0);
+            sent(&mut a);
+            a.on_engine_event(Event::Error { catalog_id: Some("c0".into()), message: "license HTTP 500: busy".into(), fatal: false });
+            assert_eq!(a.player().state, PlayState::Stopped);
+            assert!(a.status().unwrap().starts_with("Playback error: "));
+            a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+            let cmds = look_around(&mut a);
+            assert!(cmds.iter().any(|c| matches!(c, Command::Warm { .. })), "warming goes on after a per-song error: {cmds:?}");
+        }
+
+        #[test]
+        fn an_engine_killed_as_hung_mid_song_is_restarted_once_from_where_it_was() {
+            let mut a = app(3);
+            play_songs_from(&mut a, 0);
+            let t0 = Instant::now();
+            a.on_engine_event_at(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None }, t0);
+            a.on_engine_event_at(Event::Position { catalog_id: "c0".into(), position: 30.0, duration: 200.0 }, t0);
+            sent(&mut a);
+            // The watchdog kills it a position limit after its last report: far past the window
+            // in which an engine's own exit counts as mid-song, but a hang is mid-song.
+            let killed = t0 + POSITION_LIMIT;
+            a.on_engine_event_at(Event::Exiting { reason: HUNG.into() }, killed);
+            assert_eq!(sent(&mut a), vec![Command::Play { catalog_id: "c0".into(), position: Some(30.0) }, prefetch(&["c1", "c2"])]);
+            // Hung again: once is enough.
+            a.on_engine_event_at(Event::Playing { catalog_id: "c0".into(), position: 30.0, duration: 200.0, first_audio_ms: None }, killed);
+            a.on_engine_event_at(Event::Exiting { reason: HUNG.into() }, killed + POSITION_LIMIT);
+            assert!(sent(&mut a).is_empty(), "only one automatic restart");
+            assert_eq!(a.player().state, PlayState::Paused);
+            let status = a.status().unwrap();
+            assert!(status.contains("hung") && status.contains("press space"), "{status}");
+
+            // An engine that ends by itself as long after its last report is still not restarted.
+            let mut b = app(3);
+            play_songs_from(&mut b, 0);
+            b.on_engine_event_at(Event::Playing { catalog_id: "c0".into(), position: 30.0, duration: 200.0, first_audio_ms: None }, t0);
+            sent(&mut b);
+            b.on_engine_event_at(Event::Exiting { reason: "engine process ended".into() }, killed);
+            assert!(sent(&mut b).is_empty());
+        }
+
+        #[test]
+        fn a_play_the_engine_never_answered_is_restarted_once() {
+            let mut a = app(3);
+            play_songs_from(&mut a, 1);
+            sent(&mut a);
+            a.on_engine_event(Event::Exiting { reason: HUNG.into() });
+            assert_eq!(sent(&mut a), vec![play("c1"), prefetch(&["c2"])]);
+            a.on_engine_event(Event::Exiting { reason: HUNG.into() });
+            assert!(sent(&mut a).is_empty());
+            assert_eq!(a.player().state, PlayState::Paused);
+        }
+
+        #[test]
+        fn budget_a_halted_player_over_50000_songs_stays_silent_and_fast() {
+            // Largest plausible input: a 50,000-song library, the token refused, then a long
+            // session of looking around (5,000 cursor moves with highlight prefetch on, view
+            // switches, ticks) and 5,000 stale reports from the departed engine.
+            let mut a = live_app(50_000);
+            play_songs_from(&mut a, 0);
+            a.run_deferred();
+            sent(&mut a);
+            a.on_engine_event(fatal(REFUSED));
+            a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
+            let t = Instant::now();
+            for i in 0..5_000 {
+                a.last_warm = None;
+                key(&mut a, if i % 1000 < 500 { KeyCode::Char('j') } else { KeyCode::Char('k') });
+                if i % 500 == 0 {
+                    key(&mut a, KeyCode::Char('3'));
+                    key(&mut a, KeyCode::Char('2'));
+                }
+                a.on_tick(Instant::now());
+                a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: i as f64, duration: 200.0 });
+            }
+            let took = t.elapsed();
+            assert!(sent(&mut a).is_empty(), "a halted player sent commands by itself");
+            assert_eq!(a.player().state, PlayState::Paused);
+            assert!(took < Duration::from_secs(2), "5,000 keys over 50,000 songs took {took:?}");
         }
     }
 }

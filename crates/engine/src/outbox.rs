@@ -3,7 +3,7 @@
 //! newest one waits to be written, and any other event drops it, so a stale position never
 //! follows an `ended`); every other event is written, in order.
 
-use am_protocol::{encode, Event};
+use prestissimo_protocol::{encode, Event};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};

@@ -39,10 +39,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-pub use am_apple::{Album, Playlist, Song};
+pub use prestissimo_apple::{Album, Playlist, Song};
 pub use fold::fold;
 
-/// What a sync reads from. Implemented for `am_apple::Client` by the app; tests use fakes.
+/// What a sync reads from. Implemented for `prestissimo_apple::Client` by the app; tests use fakes.
 pub trait LibrarySource: Sync {
     /// Every song in the library. Calls `progress(fetched_so_far, total_if_known)` as pages
     /// arrive.
@@ -112,7 +112,7 @@ pub fn open_in_memory() -> Result<Library> {
     Library::open_in_memory()
 }
 
-/// `%LOCALAPPDATA%\amtui\library.db` (on other systems the XDG data directory).
+/// `%LOCALAPPDATA%\prestissimo\library.db` (on other systems the XDG data directory).
 pub fn default_path() -> PathBuf {
     Library::default_path()
 }
@@ -144,7 +144,7 @@ impl Library {
     }
 
     /// Opens an existing library for reading only, for another process sharing the player's
-    /// database (am-mcp). Unlike [`Library::open`] it never creates the database, never rebuilds
+    /// database (prestissimo-mcp). Unlike [`Library::open`] it never creates the database, never rebuilds
     /// a schema of another version and never moves a damaged file aside: each of those is an
     /// error here, and the contents of the database file are never changed. Reads see the
     /// player's last committed sync (WAL).
@@ -175,7 +175,7 @@ impl Library {
         if version != schema::VERSION {
             anyhow::bail!(
                 "the library at {} has schema version {version}, this build reads version {}; \
-                 open the amtui player once to rebuild it",
+                 open the prestissimo player once to rebuild it",
                 path.display(),
                 schema::VERSION
             );
@@ -201,7 +201,7 @@ impl Library {
                 let path = self.conn.path().unwrap_or("the library");
                 anyhow::bail!(
                     "the library at {path} now has schema version {version}, this build reads \
-                     version {}; open the amtui player once to rebuild it",
+                     version {}; open the prestissimo player once to rebuild it",
                     schema::VERSION
                 );
             }
@@ -234,7 +234,7 @@ impl Library {
         Self::init(Connection::open_in_memory()?)
     }
 
-    /// `%LOCALAPPDATA%\amtui\library.db` (on other systems the XDG data directory).
+    /// `%LOCALAPPDATA%\prestissimo\library.db` (on other systems the XDG data directory).
     pub fn default_path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
@@ -248,7 +248,7 @@ impl Library {
                     .map(|h| PathBuf::from(h).join(".local").join("share"))
             })
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("amtui").join("library.db")
+        base.join("prestissimo").join("library.db")
     }
 
     fn init(mut conn: Connection) -> Result<Library> {

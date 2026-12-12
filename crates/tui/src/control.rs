@@ -1,6 +1,6 @@
-//! The remote-control pipe server: `am-mcp` (or anything else speaking
-//! [`am_protocol::control`]) drives the running player through the named pipe
-//! [`am_protocol::control::pipe_name`].
+//! The remote-control pipe server: `prestissimo-mcp` (or anything else speaking
+//! [`prestissimo_protocol::control`]) drives the running player through the named pipe
+//! [`prestissimo_protocol::control::pipe_name`].
 //!
 //! One background thread waits for clients (blocked in `ConnectNamedPipe`, so an idle server
 //! costs nothing) and gives each connected client a thread of its own. A client sends one JSON
@@ -11,7 +11,7 @@
 //! [`REPLY_TIMEOUT`], gets an `Error` response; nothing a client sends can make the server panic.
 
 use crate::inbox::{Notifier, Update};
-use am_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use anyhow::{Context, Result};
 use std::ffi::c_void;
 use std::fs::File;
@@ -44,10 +44,10 @@ pub const MAX_LINE: usize = 16 << 20;
 /// Each pipe instance's buffer, each way.
 const PIPE_BUFFER: u32 = 64 << 10;
 
-/// Starts serving remote control on [`am_protocol::control::pipe_name`] for this player. Fails
-/// at once when another player (the TUI or `am --headless`) already serves it.
+/// Starts serving remote control on [`prestissimo_protocol::control::pipe_name`] for this player. Fails
+/// at once when another player (the TUI or `prestissimo --headless`) already serves it.
 pub fn serve(notifier: Notifier) -> Result<()> {
-    serve_on(&am_protocol::control::pipe_name(), notifier)
+    serve_on(&prestissimo_protocol::control::pipe_name(), notifier)
 }
 
 /// [`serve`] on any pipe name (tests use names of their own).
@@ -60,7 +60,7 @@ fn serve_with(name: &str, notifier: Notifier, timeout: Duration) -> Result<()> {
     // The first instance claims the name: when it is taken, another player is running.
     let first = create_instance(&wide, true).map_err(|e| match e.raw_os_error() {
         // ERROR_ACCESS_DENIED or ERROR_PIPE_BUSY: the pipe already exists.
-        Some(5) | Some(231) => anyhow::anyhow!("another amtui player is already running (its remote-control pipe {name} is taken)"),
+        Some(5) | Some(231) => anyhow::anyhow!("another prestissimo player is already running (its remote-control pipe {name} is taken)"),
         _ => anyhow::Error::new(e).context(format!("creating the remote-control pipe {name}")),
     })?;
     std::thread::Builder::new()
@@ -245,7 +245,7 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
 /// One request line through the UI loop and back.
 pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> ControlResponse {
     let request = match std::str::from_utf8(line) {
-        Ok(text) => match am_protocol::decode::<ControlRequest>(text) {
+        Ok(text) => match prestissimo_protocol::decode::<ControlRequest>(text) {
             Ok(r) => r,
             Err(e) => return ControlResponse::Error { message: format!("malformed request: {e}") },
         },
@@ -266,14 +266,14 @@ pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> Con
 mod tests {
     use super::*;
     use crate::inbox::{inbox, Inbox};
-    use am_protocol::control::{NowPlaying, SongInfo};
+    use prestissimo_protocol::control::{NowPlaying, SongInfo};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
 
     fn unique_name() -> String {
         static N: AtomicUsize = AtomicUsize::new(0);
-        format!(r"\\.\pipe\amtui-control-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+        format!(r"\\.\pipe\prestissimo-control-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Stands in for the UI loop: woken by the notifier, answers every control request.
@@ -488,7 +488,7 @@ mod tests {
         let (n, inbox) = inbox();
         let looper = fake_loop(inbox);
         serve_on(&name, n.clone()).unwrap();
-        // Largest plausible load: am-mcp sends one request per tool call, so a thousand back to
+        // Largest plausible load: prestissimo-mcp sends one request per tool call, so a thousand back to
         // back (one client), then four clients at once, is far beyond any real burst.
         let t = Instant::now();
         let mut c = Client::new(&name);

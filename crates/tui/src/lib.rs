@@ -1,5 +1,5 @@
-//! amtui's terminal UI: a native Apple Music player front end (ratatui + crossterm, no browser
-//! engine). Playback runs in the `am-engine` child process, driven over [`engine::EngineLink`].
+//! prestissimo's terminal UI: a native Apple Music player front end (ratatui + crossterm, no browser
+//! engine). Playback runs in the `prestissimo-engine` child process, driven over [`engine::EngineLink`].
 //!
 //! The event loop sleeps until something happens: a key, a resize, or an engine event (the
 //! engine link wakes it from its reader thread). While a song plays it also ticks at 4 Hz for the
@@ -13,11 +13,14 @@ pub mod control;
 pub mod engine;
 pub mod headless;
 pub mod inbox;
+pub mod login;
 pub mod media_keys;
 pub mod online;
 pub mod queue;
 pub mod rng;
 pub mod setup;
+pub mod signin;
+pub mod launch;
 pub mod state;
 pub mod ui;
 
@@ -50,7 +53,7 @@ enum Wake {
 }
 
 /// Runs the player on this terminal until the user quits, with the saved volume and view from
-/// `%APPDATA%\amtui\state.json` (written back once they stop changing, and on quit).
+/// `%APPDATA%\prestissimo\state.json` (written back once they stop changing, and on quit).
 pub fn run<C: Catalog, E: EngineLink>(catalog: C, engine: E) -> Result<()> {
     let path = state::state_path();
     let app = App::new(catalog, engine, state::load(&path));
@@ -233,7 +236,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use am_protocol::{Command, Event};
+    use prestissimo_protocol::{Command, Event};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use std::sync::mpsc::Sender;
@@ -279,7 +282,7 @@ mod tests {
     #[test]
     fn enter_typed_ahead_with_the_query_plays_a_result_of_that_query() {
         let songs = (0..100)
-            .map(|i| am_apple::Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), ..Default::default() })
+            .map(|i| prestissimo_apple::Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), ..Default::default() })
             .collect();
         let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved::default());
         app.resize(200, 60);
@@ -303,7 +306,7 @@ mod tests {
 
     #[test]
     fn holding_a_volume_key_writes_the_state_file_once_after_the_keys_stop() {
-        let dir = std::env::temp_dir().join(format!("amtui-save-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("prestissimo-save-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = App::new(FakeCatalog::demo(1000), RecordingEngine::default(), Saved { volume: 0.5, view: View::Songs });
@@ -391,16 +394,16 @@ mod tests {
         }
     }
 
-    /// Remote control (am-mcp) drives the TUI loop through the inbox: an idle spell, then Play,
+    /// Remote control (prestissimo-mcp) drives the TUI loop through the inbox: an idle spell, then Play,
     /// Next and Pause, each answered before the next, then another idle spell and `q`. Nothing
     /// else wakes the loop: the engine link can wake it, and a loading or paused song does not
     /// tick. With media keys, the client also checks after each answer that the overlay got the
     /// change before the loop slept again, and that it got nothing while idle. Returns the loop's
     /// stats, the starts of the media keys and what reached the overlay.
     fn remote_session(with_keys: bool) -> (LoopStats, u64, Vec<Option<media_keys::Shown>>) {
-        use am_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+        use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
         let songs = (0..10)
-            .map(|i| am_apple::Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() })
+            .map(|i| prestissimo_apple::Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() })
             .collect();
         let mut app = App::new(FakeCatalog::new(songs), WakingEngine::default(), Saved::default());
         app.resize(200, 60);

@@ -1,0 +1,31 @@
+// prestissimo relay: lets claude.ai reach the prestissimo MCP tools on your own PC.
+// Wire contract: docs/remote-mcp.md, "Wire contract (v1)".
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "prestissimo-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  // global_fetch_strictly_public: required by the OAuth library before it fetches a
+  // client's metadata document (Client ID Metadata Documents), as SSRF protection.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // Off on purpose: the relay keeps no logs of its own and never logs message bodies or secrets.
+  "observability": { "enabled": false },
+
+  // One Durable Object instance holds the PC's WebSocket link, the approval-code lockout state
+  // and the sign-in rate limits.
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "RelayHub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RelayHub"] }],
+
+  // OAuth clients, grants and tokens (hashed) for @cloudflare/workers-oauth-provider.
+  // No id: Wrangler and the Deploy button create the namespace in your account.
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }]
+
+  // Secrets RELAY_SECRET and APPROVAL_CODE (names in .dev.vars.example): set with
+  // `wrangler secret put` after the first deploy, or prompted by the Deploy button. Never in this
+  // file. Deliberately not listed under "secrets.required": Wrangler then refuses the first deploy
+  // of a new Worker. Until both are set the relay answers "not set up".
+}

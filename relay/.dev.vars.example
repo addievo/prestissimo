@@ -1,0 +1,10 @@
+# Secrets of the prestissimo relay. Names only: never put real values in this file or in git.
+# Deployed: `npx wrangler secret put <NAME>` after the first `npx wrangler deploy` (or the Deploy to
+# Cloudflare button prompts for them).
+# Local `wrangler dev`: copy this file to .dev.vars (git-ignored) and fill in test values.
+
+# 32 random bytes, base64url without padding (43 characters). Opens the PC link and the admin endpoints.
+RELAY_SECRET=
+
+# 16 Crockford base32 characters, shown as ABCD-EFGH-JKMN-PQRS. Typed on the consent page.
+APPROVAL_CODE=

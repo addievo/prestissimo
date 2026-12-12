@@ -5,7 +5,7 @@
 //! copies pointers, not songs.
 
 use crate::rng::Rng;
-use am_apple::Song;
+use prestissimo_apple::Song;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

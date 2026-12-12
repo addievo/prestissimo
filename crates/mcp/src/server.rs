@@ -1,31 +1,45 @@
 //! The MCP face of [`crate::tools`]: one rmcp tool per method, each run on a blocking thread
-//! (pipe, SQLite and HTTP calls all block) so the stdio transport never stalls.
+//! (pipe, SQLite and HTTP calls all block) so the transport never stalls.
+//!
+//! This handler is the only implementation of the protocol: `prestissimo-mcp` serves it over stdio and
+//! `prestissimo-relay` serves the same handler for each message from claude.ai (see [`crate::dispatch`]).
 
-use crate::player::PipeClient;
-use crate::sources::{AppleCatalogue, LocalLibrary};
+use crate::player::{PipeClient, Player};
+use crate::sources::{AppleCatalogue, Catalogue, Library, LocalLibrary};
 use crate::tools::*;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use std::sync::Arc;
 
-pub type RealTools = Tools<PipeClient, LocalLibrary, AppleCatalogue>;
+/// The tools over any player, library and catalogue (the real ones, or fakes in tests).
+pub type ServerTools = Tools<Box<dyn Player>, Box<dyn Library>, Box<dyn Catalogue>>;
 
 #[derive(Clone)]
 pub struct AmServer {
-    tools: Arc<RealTools>,
+    tools: Arc<ServerTools>,
     tool_router: ToolRouter<Self>,
 }
 
 impl AmServer {
     /// Builds the server without touching the player, the library or the network.
-    pub fn new(tools: RealTools) -> Self {
+    pub fn new(tools: ServerTools) -> Self {
         AmServer { tools: Arc::new(tools), tool_router: Self::tool_router() }
+    }
+
+    /// The server over the user's player (started when needed), library and catalogue.
+    pub fn real() -> Self {
+        Self::with(PipeClient::new(), LocalLibrary::new(prestissimo_library::default_path()), AppleCatalogue::default())
+    }
+
+    /// The server over the given player, library and catalogue.
+    pub fn with(player: impl Player + 'static, library: impl Library + 'static, catalogue: impl Catalogue + 'static) -> Self {
+        Self::new(Tools::new(Box::new(player), Box::new(library), Box::new(catalogue)))
     }
 
     async fn run<F>(&self, f: F) -> Result<String, String>
     where
-        F: FnOnce(&RealTools) -> Result<String, String> + Send + 'static,
+        F: FnOnce(&ServerTools) -> Result<String, String> + Send + 'static,
     {
         let tools = self.tools.clone();
         match tokio::task::spawn_blocking(move || f(&tools)).await {
@@ -155,7 +169,7 @@ impl AmServer {
     }
 }
 
-#[tool_handler(router = self.tool_router, name = "amtui", instructions = "Controls amtui, a native Apple Music player on this Windows PC. Playback tools start the player in the background when it is not running. To play something, call play with search words (the library is searched first, then the Apple Music catalogue) or with a catalog_id from a search result. Use play_playlist for library playlists by name and add_to_queue to queue a song. now_playing and queue report what plays. Searching never interrupts playback.")]
+#[tool_handler(router = self.tool_router, name = "prestissimo", instructions = "Controls prestissimo, a native Apple Music player on this Windows PC. Playback tools start the player in the background when it is not running. To play something, call play with search words (the library is searched first, then the Apple Music catalogue) or with a catalog_id from a search result. Use play_playlist for library playlists by name and add_to_queue to queue a song. now_playing and queue report what plays. Searching never interrupts playback.")]
 impl ServerHandler for AmServer {}
 
 #[cfg(test)]
@@ -198,10 +212,10 @@ mod tests {
             assert!(!text.contains("lyric"), "no lyrics through remote control: {}", t.name);
             assert!(!text.contains('\u{2014}'), "no em dash in {}", t.name);
         }
-        let info = AmServer::new(Tools::new(PipeClient::new(), LocalLibrary::new("unused.db".into()), AppleCatalogue::default())).get_info();
+        let info = AmServer::with(PipeClient::new(), LocalLibrary::new("unused.db".into()), AppleCatalogue::default()).get_info();
         let instructions = info.instructions.unwrap_or_default();
         assert!(instructions.contains("play_playlist") && !instructions.contains('\u{2014}'), "{instructions}");
-        assert_eq!(info.server_info.name, "amtui");
+        assert_eq!(info.server_info.name, "prestissimo");
     }
 
     #[test]

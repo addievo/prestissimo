@@ -1,4 +1,4 @@
-//! am-library behaviour and speed. The budget test syncs a 50,000-song library and asserts the
+//! prestissimo-library behaviour and speed. The budget test syncs a 50,000-song library and asserts the
 //! wall-clock budgets the TUI relies on; the rest pin down ranking, folding, sync semantics and
 //! that every field survives the round trip.
 
@@ -6,14 +6,14 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use am_library::{Library, SongSort, SyncProgress};
+use prestissimo_library::{Library, SongSort, SyncProgress};
 use common::*;
 
-fn sync(lib: &mut Library, source: &FakeSource) -> am_library::SyncStats {
+fn sync(lib: &mut Library, source: &FakeSource) -> prestissimo_library::SyncStats {
     lib.sync(source, &mut |_| {}).expect("sync")
 }
 
-fn mem_with(songs: Vec<am_library::Song>) -> Library {
+fn mem_with(songs: Vec<prestissimo_library::Song>) -> Library {
     let mut lib = Library::open_in_memory().unwrap();
     sync(&mut lib, &FakeSource { songs, ..FakeSource::default() });
     lib
@@ -215,8 +215,8 @@ fn empty_library_answers_everything() {
 // ---------------------------------------------------------------------------------------------
 // Round trip, browse and playlists
 
-fn full_song() -> am_library::Song {
-    am_library::Song {
+fn full_song() -> prestissimo_library::Song {
+    prestissimo_library::Song {
         catalog_id: Some("1440857781".into()),
         library_id: Some("i.ABCDEFGH".into()),
         name: "Hopp\u{ed}polla \u{2013} \u{6771}\u{4eac} \u{1F3B5}".into(),
@@ -238,11 +238,11 @@ fn full_song() -> am_library::Song {
 fn every_song_field_round_trips() {
     let _g = serial();
     let full = full_song();
-    let bare = am_library::Song {
+    let bare = prestissimo_library::Song {
         name: "Bare".into(),
         artist: String::new(),
         album: String::new(),
-        ..am_library::Song::default()
+        ..prestissimo_library::Song::default()
     };
     let mut pl = playlist("1", "Mixed");
     pl.catalog_id = Some("pl.123".into());
@@ -788,12 +788,12 @@ fn open_after_an_unclean_exit_replays_a_full_wal_within_budget() {
 
 #[test]
 fn default_path_is_under_local_app_data() {
-    let path = am_library::default_path();
-    assert!(path.ends_with("amtui/library.db") || path.ends_with("amtui\\library.db"), "{path:?}");
+    let path = prestissimo_library::default_path();
+    assert!(path.ends_with("prestissimo/library.db") || path.ends_with("prestissimo\\library.db"), "{path:?}");
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         assert!(path.starts_with(base));
     }
-    assert_eq!(am_library::Library::default_path(), path);
+    assert_eq!(prestissimo_library::Library::default_path(), path);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -881,10 +881,10 @@ fn big_library_meets_every_budget() {
     }
 
     // The longest query accepted: 32 distinct terms, prefixes of one song's own words.
-    let prefix_terms = |s: &am_library::Song| {
+    let prefix_terms = |s: &prestissimo_library::Song| {
         let mut terms: Vec<String> = Vec::new();
         for field in [&s.name, &s.artist, &s.album] {
-            for word in am_library::fold(field).split(' ').filter(|w| !w.is_empty()) {
+            for word in prestissimo_library::fold(field).split(' ').filter(|w| !w.is_empty()) {
                 for end in 1..=word.chars().count() {
                     let t: String = word.chars().take(end).collect();
                     if !terms.contains(&t) && terms.len() < 32 {
@@ -917,24 +917,24 @@ fn big_library_meets_every_budget() {
     let albums = lib.albums(3_900, 200).unwrap();
     let albums_time = t.elapsed();
     let all_albums = lib.albums(0, 10_000).unwrap();
-    let sample: Vec<&am_library::Album> = all_albums.iter().step_by(40).collect();
+    let sample: Vec<&prestissimo_library::Album> = all_albums.iter().step_by(40).collect();
     let t = Instant::now();
-    let by_id: Vec<Vec<am_library::Song>> = sample.iter().map(|a| lib.album_songs(a).unwrap()).collect();
+    let by_id: Vec<Vec<prestissimo_library::Song>> = sample.iter().map(|a| lib.album_songs(a).unwrap()).collect();
     let album_songs_time = t.elapsed() / sample.len() as u32;
     let album_tracks: usize = by_id.iter().map(Vec::len).sum();
     // The same albums seen from the catalogue (no ids): found by title and artist.
-    let catalog: Vec<am_library::Album> = sample
+    let catalog: Vec<prestissimo_library::Album> = sample
         .iter()
-        .map(|a| am_library::Album { library_id: None, catalog_id: None, ..(*a).clone() })
+        .map(|a| prestissimo_library::Album { library_id: None, catalog_id: None, ..(*a).clone() })
         .collect();
     let t = Instant::now();
-    let by_key: Vec<Vec<am_library::Song>> = catalog.iter().map(|a| lib.album_songs(a).unwrap()).collect();
+    let by_key: Vec<Vec<prestissimo_library::Song>> = catalog.iter().map(|a| lib.album_songs(a).unwrap()).collect();
     let catalog_time = t.elapsed() / sample.len() as u32;
     // And by an artist the library does not hold: the unclaimed-song fallbacks, which find
     // nothing (no synthetic artist can share a word with this one).
     let t = Instant::now();
     for a in &catalog {
-        let stranger = am_library::Album { artist: "Qqq Qqqx".into(), ..a.clone() };
+        let stranger = prestissimo_library::Album { artist: "Qqq Qqqx".into(), ..a.clone() };
         assert!(lib.album_songs(&stranger).unwrap().is_empty(), "{:?}", stranger.name);
     }
     let stranger_time = t.elapsed() / sample.len() as u32;
@@ -980,7 +980,7 @@ fn big_library_meets_every_budget() {
     // And the answers are right.
     assert_eq!(lib.song_count().unwrap(), 50_000);
     assert_eq!(page.len(), 200);
-    let keys: Vec<String> = page.iter().map(|s| am_library::fold(&s.name)).collect();
+    let keys: Vec<String> = page.iter().map(|s| prestissimo_library::fold(&s.name)).collect();
     assert!(keys.windows(2).all(|w| w[0] <= w[1]), "Name order broken");
     assert_eq!(deep.len(), 200);
     assert_eq!(albums.len(), 100);
@@ -994,7 +994,7 @@ fn big_library_meets_every_budget() {
     let (mut linked, mut elsewhere) = (0, 0);
     for a in &all_albums {
         for s in lib.album_songs(a).unwrap() {
-            assert_eq!(am_library::fold(&s.album), am_library::fold(&a.name), "{:?}", s.name);
+            assert_eq!(prestissimo_library::fold(&s.album), prestissimo_library::fold(&a.name), "{:?}", s.name);
             let n = usize::from_str_radix(&s.library_id.as_deref().unwrap()[2..], 16).unwrap();
             if a.library_id != Some(format!("l.{:08X}", n * 4_000 / 50_000)) {
                 elsewhere += 1;
@@ -1011,8 +1011,8 @@ fn big_library_meets_every_budget() {
         let twins = all_albums
             .iter()
             .filter(|b| {
-                am_library::fold(&b.name) == am_library::fold(&a.name)
-                    && am_library::fold(&b.artist) == am_library::fold(&a.artist)
+                prestissimo_library::fold(&b.name) == prestissimo_library::fold(&a.name)
+                    && prestissimo_library::fold(&b.artist) == prestissimo_library::fold(&a.artist)
             })
             .count();
         if twins == 1 {
@@ -1024,7 +1024,7 @@ fn big_library_meets_every_budget() {
     // Every search result equals a brute-force scan of all 50,000 songs, at both page sizes,
     // and so do a sample of the adversarial queries (the ranked walk's early stop).
     let reference = Reference::new(&source.songs);
-    let check = |q: &str, limit: usize, hits: &[am_library::Song]| {
+    let check = |q: &str, limit: usize, hits: &[prestissimo_library::Song]| {
         let want: Vec<&Option<String>> =
             reference.search(q, limit).into_iter().map(|i| &source.songs[i].library_id).collect();
         let got: Vec<&Option<String>> = hits.iter().map(|s| &s.library_id).collect();

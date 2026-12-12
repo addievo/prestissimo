@@ -2,7 +2,7 @@
 //! From PowerShell (quote the `--`, or PowerShell drops it before it reaches build.ps1):
 //!
 //! ```text
-//! $env:AM_USER_TOKEN = ...; .\build.ps1 test --release -p am-apple --test live '--' --ignored --nocapture --test-threads=1 --skip live_wire_shapes
+//! $env:PRESTISSIMO_USER_TOKEN = ...; .\build.ps1 test --release -p prestissimo-apple --test live '--' --ignored --nocapture --test-threads=1 --skip live_wire_shapes
 //! ```
 //!
 //! Output is counts and field presence only: no names, ids or tokens are printed. Requests:
@@ -13,7 +13,7 @@
 //! Each call has a generous wall-clock budget, so a lost-concurrency regression (pages read one
 //! at a time, about 4x slower) or a needless retry fails instead of passing quietly.
 
-use am_apple::{artwork_url, Client, Playlist, Song};
+use prestissimo_apple::{artwork_url, Client, Playlist, Song};
 use std::time::{Duration, Instant};
 
 /// Budget for reading `items` library resources 100 per page with 4 pages in flight: 3 s, plus
@@ -58,7 +58,7 @@ fn song_presence(label: &str, songs: &[Song]) {
 }
 
 #[test]
-#[ignore = "hits the live Apple Music API; needs AM_USER_TOKEN"]
+#[ignore = "hits the live Apple Music API; needs PRESTISSIMO_USER_TOKEN"]
 fn live_library() {
     let c = Client::new().expect("client");
 
@@ -83,7 +83,7 @@ fn live_library() {
     let albums = c.library_albums().expect("library_albums");
     within("library_albums", t.elapsed(), collection_budget(albums.len()));
     let n = albums.len();
-    let count = |f: &dyn Fn(&am_apple::Album) -> bool| pct(albums.iter().filter(|a| f(a)).count(), n);
+    let count = |f: &dyn Fn(&prestissimo_apple::Album) -> bool| pct(albums.iter().filter(|a| f(a)).count(), n);
     println!(
         "library_albums: {n} albums; catalog_id {}, library_id {}, name {}, artist {}, year {}, track_count {}, artwork {}, date_added {}",
         count(&|a| a.catalog_id.is_some()),
@@ -123,7 +123,7 @@ fn live_library() {
 }
 
 #[test]
-#[ignore = "hits the live Apple Music API; needs AM_USER_TOKEN"]
+#[ignore = "hits the live Apple Music API; needs PRESTISSIMO_USER_TOKEN"]
 fn live_catalog() {
     let c = Client::new().expect("client");
 
@@ -178,7 +178,7 @@ fn live_catalog() {
 }
 
 #[test]
-#[ignore = "hits the live Apple Music API; needs AM_USER_TOKEN"]
+#[ignore = "hits the live Apple Music API; needs PRESTISSIMO_USER_TOKEN"]
 fn live_recent() {
     let c = Client::new().expect("client");
     let t = Instant::now();
@@ -208,7 +208,7 @@ fn timing_of(ttml: &str) -> &str {
 /// Raw wire facts behind the mapping decisions (catalogue ids, playParams, syncedLyrics), as
 /// counts only. About 22 requests.
 #[test]
-#[ignore = "hits the live Apple Music API; needs AM_USER_TOKEN"]
+#[ignore = "hits the live Apple Music API; needs PRESTISSIMO_USER_TOKEN"]
 fn live_wire_shapes() {
     use serde_json::Value;
     let c = Client::new().expect("client");

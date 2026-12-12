@@ -5,7 +5,8 @@
 //! `key-system: com.microsoft.playready`. The module keeps the key; we never see it.
 
 use crate::apple::{cache_dir, Client};
-use am_media::win::playready::{self, SessionEvent};
+use crate::fatal::{check_token, Call};
+use prestissimo_media::win::playready::{self, SessionEvent};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use std::sync::mpsc;
@@ -46,7 +47,7 @@ impl Drm {
     /// Opens the system PlayReady module (software security level, the one this PC supports).
     pub fn open() -> Result<Drm> {
         let store = cache_dir().join("cdm");
-        let cdm = playready::create(playready::RECOMMENDATION, false, "amtui", &store)
+        let cdm = playready::create(playready::RECOMMENDATION, false, "prestissimo", &store)
             .context("opening Windows' PlayReady module")?;
         Ok(Drm { cdm })
     }
@@ -66,7 +67,7 @@ impl Drm {
             }
         };
         let challenge = soap_challenge(&message)?;
-        let lic = client.license(adam_id, key_uri, &challenge)?;
+        let lic = client.license(adam_id, key_uri, &challenge).map_err(|e| check_token(e, Call::License))?;
         // SAFETY: a plain call; the response lives across it.
         unsafe { session.Update(&lic) }.context("the module rejected Apple's license")?;
         let deadline = Instant::now() + Duration::from_secs(5);

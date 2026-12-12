@@ -1,3 +1,0 @@
-# This PC caps heavy compute well below its 12 threads (an all-core load crashed the overclock).
-[build]
-jobs = 6

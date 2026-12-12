@@ -1,4 +1,4 @@
-//! The engine protocol: the `am` TUI drives `am-engine serve` over its stdin/stdout, one JSON
+//! The engine protocol: the `prestissimo` TUI drives `prestissimo-engine serve` over its stdin/stdout, one JSON
 //! object per line. Commands go in, events come out. stderr is free-form logging.
 //!
 //! The engine is a separate process because Windows' PlayReady stack starts a display-polling
@@ -8,6 +8,17 @@
 use serde::{Deserialize, Serialize};
 
 pub mod control;
+
+/// The fatal [`Event::Error`] message when Apple refuses the user's sign-in (expired, signed out).
+/// The player answers it by opening Apple's sign-in window.
+pub const SIGN_IN_REFUSED: &str = "Apple Music did not accept your sign-in";
+/// The fatal [`Event::Error`] message when there is no sign-in at all yet.
+pub const SIGN_IN_MISSING: &str = "You are not signed in to Apple Music";
+
+/// Whether a fatal error message means "sign in" (as opposed to, say, PlayReady being unavailable).
+pub fn needs_sign_in(message: &str) -> bool {
+    message == SIGN_IN_REFUSED || message == SIGN_IN_MISSING
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -48,8 +59,19 @@ pub enum Event {
     Prefetched { catalog_id: String },
     /// No speakers or headphones are active; playback waits for one.
     NoOutputDevice,
-    Error { catalog_id: Option<String>, message: String },
-    /// The engine is exiting (idle timeout or Shutdown).
+    /// Something failed: about the song `catalog_id`, or the engine itself when None.
+    Error {
+        catalog_id: Option<String>,
+        message: String,
+        /// The engine cannot play any song until the user acts: Apple refused the sign-in token,
+        /// none is set up, or Windows' PlayReady is not available. The engine exits right after
+        /// (a later Play starts a fresh one), and the app sends nothing more by itself. Lines
+        /// from engines that predate the field read as false: an error about one song.
+        #[serde(default)]
+        fatal: bool,
+    },
+    /// The engine is exiting (idle timeout, Shutdown, a fatal error, or a start-up that failed).
+    /// Its process ends within seconds; the link kills one that does not.
     Exiting { reason: String },
     /// Warm-up done: the next Play needs no protected-path warm-up. `ms` since the Warm command.
     Warmed { catalog_id: String, ms: u64 },
@@ -81,5 +103,44 @@ mod tests {
         assert_eq!(encode(&w), r#"{"cmd":"warm","catalog_id":"7"}"#);
         let d = Event::Warmed { catalog_id: "7".into(), ms: 3100 };
         assert_eq!(decode::<Event>(&encode(&d)).unwrap(), d);
+    }
+
+    #[test]
+    fn an_error_line_without_the_fatal_field_is_about_one_song() {
+        // As engines before the field wrote it.
+        let old = r#"{"event":"error","catalog_id":"5","message":"license HTTP 500: busy"}"#;
+        assert_eq!(
+            decode::<Event>(old).unwrap(),
+            Event::Error { catalog_id: Some("5".into()), message: "license HTTP 500: busy".into(), fatal: false }
+        );
+        let fatal = Event::Error { catalog_id: None, message: "no sign-in".into(), fatal: true };
+        let line = encode(&fatal);
+        assert_eq!(line, r#"{"event":"error","catalog_id":null,"message":"no sign-in","fatal":true}"#);
+        assert_eq!(decode::<Event>(&line).unwrap(), fatal);
+        assert!(decode::<Event>(r#"{"event":"error","catalog_id":null,"message":"x","fatal":"yes"}"#).is_err());
+    }
+
+    #[test]
+    fn budget_a_long_session_of_error_lines_decodes_quickly() {
+        // Largest plausible input: an error per second for four hours, half of them in the old
+        // form without `fatal`, each with a 2 KB message.
+        let msg = "x".repeat(2048);
+        let lines: Vec<String> = (0..4 * 3600)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!(r#"{{"event":"error","catalog_id":"{i}","message":"{msg}"}}"#)
+                } else {
+                    encode(&Event::Error { catalog_id: None, message: msg.clone(), fatal: i % 3 == 0 })
+                }
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let fatal = lines
+            .iter()
+            .filter(|l| matches!(decode::<Event>(l), Ok(Event::Error { fatal: true, .. })))
+            .count();
+        let took = t.elapsed();
+        assert_eq!(fatal, (0..4 * 3600).filter(|i| i % 2 == 1 && i % 3 == 0).count());
+        assert!(took < std::time::Duration::from_millis(500), "decoding {} error lines took {took:?}", lines.len());
     }
 }

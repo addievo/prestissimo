@@ -1,5 +1,5 @@
-//! Remote control of a running player (the `am` TUI, or `am --headless`) over a local named pipe,
-//! one JSON object per line: a [`ControlRequest`] in, a [`ControlResponse`] out. `am-mcp` uses it
+//! Remote control of a running player (the `prestissimo` TUI, or `prestissimo --headless`) over a local named pipe,
+//! one JSON object per line: a [`ControlRequest`] in, a [`ControlResponse`] out. `prestissimo-mcp` uses it
 //! to let AI clients (Claude Code, Codex, Claude Desktop, claude.ai) drive playback.
 //!
 //! Only player and queue operations go through the player: library search (SQLite, read
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub fn pipe_name() -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let safe: String = user.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!(r"\\.\pipe\amtui-control-{safe}")
+    format!(r"\\.\pipe\prestissimo-control-{safe}")
 }
 
 /// A song as the control protocol carries it (enough to queue, show and play it).
@@ -77,6 +77,6 @@ mod tests {
         assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), r);
         let e = ControlResponse::Error { message: "x".into() };
         assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&e).unwrap()).unwrap(), e);
-        assert!(pipe_name().starts_with(r"\\.\pipe\amtui-control-"));
+        assert!(pipe_name().starts_with(r"\\.\pipe\prestissimo-control-"));
     }
 }

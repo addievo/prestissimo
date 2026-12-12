@@ -1,4 +1,4 @@
-//! `open_read_only`: what another process (am-mcp) uses to read the player's library. It reads
+//! `open_read_only`: what another process (prestissimo-mcp) uses to read the player's library. It reads
 //! what the player synced and never changes the contents of `library.db`: no write, no rebuild,
 //! no move (the tests compare the file's bytes before and after). It is still a connection to a
 //! WAL database, though: it creates `-wal` and `-shm` when they are missing, rebuilds the WAL
@@ -12,18 +12,18 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use am_library::Library;
+use prestissimo_library::Library;
 use common::*;
 
 /// A fresh, empty folder for one test.
 fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("am-library-ro-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("prestissimo-library-ro-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }
 
-fn synced(path: &Path, songs: Vec<am_library::Song>) {
+fn synced(path: &Path, songs: Vec<prestissimo_library::Song>) {
     let mut lib = Library::open(path).unwrap();
     lib.sync(&FakeSource { songs, ..FakeSource::default() }, &mut |_| {}).unwrap();
 }
@@ -62,7 +62,7 @@ fn a_missing_library_is_an_error_and_is_never_created() {
     let _g = serial();
     let d = dir("missing");
     let path = d.join("library.db");
-    assert!(am_library::open_read_only(&path).is_err());
+    assert!(prestissimo_library::open_read_only(&path).is_err());
     assert!(!path.exists(), "no file was created");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -76,7 +76,7 @@ fn reads_what_the_player_synced_after_the_player_closed() {
     // The player is gone: its last close checkpointed the WAL into the file and deleted it.
     assert_eq!(sidecars(&path), (false, false));
     let before = digest(&path);
-    let lib = am_library::open_read_only(&path).unwrap();
+    let lib = prestissimo_library::open_read_only(&path).unwrap();
     assert_eq!(sidecars(&path), (true, true), "a WAL connection: the reader creates the WAL and its index");
     assert_eq!(names(&lib.search("halo", 10).unwrap()), ["Halo"]);
     assert_eq!(lib.song_count().unwrap(), 2);
@@ -98,7 +98,7 @@ fn sees_a_new_sync_from_a_player_that_is_open_and_never_blocks_it() {
     let path = d.join("library.db");
     synced(&path, vec![song("1", "Halo", "A", "B")]);
     let mut writer = Library::open(&path).unwrap();
-    let reader = am_library::open_read_only(&path).unwrap();
+    let reader = prestissimo_library::open_read_only(&path).unwrap();
     assert_eq!(reader.song_count().unwrap(), 1);
     // The player syncs while the reader keeps its connection open between reads. The one way a
     // reader can hold a sync up is the post-sync checkpoint waiting for a read in progress (150 ms
@@ -118,7 +118,7 @@ fn sees_a_new_sync_from_a_player_that_is_open_and_never_blocks_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The usual order: am-mcp answers a tool call while the player is closed, then the player starts
+/// The usual order: prestissimo-mcp answers a tool call while the player is closed, then the player starts
 /// and syncs with the reader still open, quits, and the reader closes last.
 #[test]
 fn a_reader_open_first_lets_the_player_start_and_sync_then_closes_last() {
@@ -127,7 +127,7 @@ fn a_reader_open_first_lets_the_player_start_and_sync_then_closes_last() {
     let path = d.join("library.db");
     synced(&path, vec![song("1", "Halo", "A", "B")]);
     let before = digest(&path);
-    let reader = am_library::open_read_only(&path).unwrap();
+    let reader = prestissimo_library::open_read_only(&path).unwrap();
     assert_eq!(names(&reader.search("halo", 10).unwrap()), ["Halo"]);
     assert_eq!(digest(&path), before, "reading changed nothing in the file");
 
@@ -159,7 +159,7 @@ fn a_reader_open_first_lets_the_player_start_and_sync_then_closes_last() {
 }
 
 /// The player died after a full-library sync committed but before its checkpoint (a reader held
-/// its snapshot across the sync), and am-mcp is the first to open the files it left.
+/// its snapshot across the sync), and prestissimo-mcp is the first to open the files it left.
 #[test]
 fn a_read_only_first_open_over_a_full_wal_from_an_unclean_exit_reads_it_and_keeps_it() {
     let _g = serial();
@@ -185,7 +185,7 @@ fn a_read_only_first_open_over_a_full_wal_from_an_unclean_exit_reads_it_and_keep
 
     // The open rebuilds the WAL index from the WAL (its first read).
     let t = Instant::now();
-    let reader = am_library::open_read_only(&path).unwrap();
+    let reader = prestissimo_library::open_read_only(&path).unwrap();
     let opened = t.elapsed();
     assert_eq!(reader.song_count().unwrap(), 50_000, "the sync is read from the WAL");
     assert_eq!(reader.playlist_songs(&big.big_playlist).unwrap().len(), 5_000);
@@ -199,14 +199,14 @@ fn a_read_only_first_open_over_a_full_wal_from_an_unclean_exit_reads_it_and_keep
     eprintln!("read-only first open over a {:.1} MB WAL: {:.2} ms", wal as f64 / 1048576.0, ms(opened));
     assert!(opened < RECOVERY_OPEN_BUDGET, "the open took {opened:?}");
 
-    // Until the player runs again, every am-mcp call (open, checked search, close) is a first
+    // Until the player runs again, every prestissimo-mcp call (open, checked search, close) is a first
     // open over that WAL and rebuilds its index again.
     let qs = queries(&big, 20, 5);
     let calls: Vec<Duration> = qs
         .iter()
         .map(|q| {
             let t = Instant::now();
-            let reader = am_library::open_read_only(&path).unwrap();
+            let reader = prestissimo_library::open_read_only(&path).unwrap();
             drop(reader.read_checked(|l| l.search(q, 25)).unwrap());
             drop(reader);
             t.elapsed()
@@ -235,7 +235,7 @@ fn a_library_of_another_schema_version_is_an_error_and_is_left_alone() {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.pragma_update(None, "user_version", 1).unwrap();
     }
-    let err = am_library::open_read_only(&path).unwrap_err();
+    let err = prestissimo_library::open_read_only(&path).unwrap_err();
     assert!(format!("{err:#}").contains("schema version 1"), "{err:#}");
     // Nothing was rebuilt: the version and the data are still there.
     assert_eq!(user_version(&path), 1);
@@ -253,7 +253,7 @@ fn read_checked_refuses_a_library_whose_schema_version_changed_after_the_open() 
     let d = dir("version-later");
     let path = d.join("library.db");
     synced(&path, vec![song("1", "Halo", "A", "B")]);
-    let reader = am_library::open_read_only(&path).unwrap();
+    let reader = prestissimo_library::open_read_only(&path).unwrap();
     assert_eq!(reader.read_checked(|l| l.song_count()).unwrap(), 1);
     let ours = user_version(&path);
     {
@@ -283,7 +283,7 @@ fn a_read_in_progress_sees_one_snapshot_and_holds_the_checkpoint_back_a_bounded_
     let path = d.join("library.db");
     synced(&path, vec![song("1", "Halo", "A", "B")]);
     let mut player = Library::open(&path).unwrap();
-    let reader = am_library::open_read_only(&path).unwrap();
+    let reader = prestissimo_library::open_read_only(&path).unwrap();
     let next = FakeSource { songs: vec![song("1", "Halo", "A", "B"), song("2", "Crown", "C", "D")], ..FakeSource::default() };
     let took = reader
         .read_checked(|l| {
@@ -312,7 +312,7 @@ fn a_damaged_file_is_an_error_and_is_not_moved_aside() {
     let path = d.join("library.db");
     std::fs::write(&path, b"this is not a database, just some bytes that are long enough to look like a header.......").unwrap();
     let before = digest(&path);
-    assert!(am_library::open_read_only(&path).is_err());
+    assert!(prestissimo_library::open_read_only(&path).is_err());
     assert!(path.exists(), "the file stays where it is");
     assert_eq!(digest(&path), before);
     let leftovers: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -327,7 +327,7 @@ fn writes_through_a_read_only_library_fail_and_change_nothing() {
     let path = d.join("library.db");
     synced(&path, vec![song("1", "Halo", "A", "B")]);
     let before = digest(&path);
-    let mut lib = am_library::open_read_only(&path).unwrap();
+    let mut lib = prestissimo_library::open_read_only(&path).unwrap();
     assert!(lib.sync(&FakeSource::default(), &mut |_| {}).is_err(), "an empty sync would have wiped it");
     drop(lib);
     assert_eq!(digest(&path), before);
@@ -335,7 +335,7 @@ fn writes_through_a_read_only_library_fail_and_change_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// What am-mcp does per library call (open, checked search, close), at the 95th percentile.
+/// What prestissimo-mcp does per library call (open, checked search, close), at the 95th percentile.
 /// Measured about 2 ms with the player closed and 1.6 ms with it open.
 const PER_CALL_P95_BUDGET: Duration = Duration::from_millis(10);
 
@@ -358,7 +358,7 @@ fn opening_and_searching_a_50k_library_read_only_is_fast() {
 
     // One connection kept open: plain searches, then searches through read_checked.
     let t = Instant::now();
-    let lib = am_library::open_read_only(&path).unwrap();
+    let lib = prestissimo_library::open_read_only(&path).unwrap();
     let opened = t.elapsed();
     let plain = p95(qs.iter().map(|q| timed(&mut || drop(lib.search(q, 25).unwrap()))).collect());
     let checked = p95(qs.iter().map(|q| timed(&mut || drop(lib.read_checked(|l| l.search(q, 25)).unwrap()))).collect());
@@ -371,7 +371,7 @@ fn opening_and_searching_a_50k_library_read_only_is_fast() {
             .iter()
             .map(|q| {
                 timed(&mut || {
-                    let lib = am_library::open_read_only(&path).unwrap();
+                    let lib = prestissimo_library::open_read_only(&path).unwrap();
                     drop(lib.read_checked(|l| l.search(q, 25)).unwrap());
                 })
             })

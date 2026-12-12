@@ -94,12 +94,12 @@ pub(crate) fn parse_retry_after(v: &str) -> Option<u64> {
     v.trim().parse().ok()
 }
 
-/// `%APPDATA%\amtui` (settings, the user token) and `%LOCALAPPDATA%\amtui` (caches).
+/// `%APPDATA%\prestissimo` (settings, the user token) and `%LOCALAPPDATA%\prestissimo` (caches).
 pub fn config_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("amtui")
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("prestissimo")
 }
 pub fn cache_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("amtui")
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("prestissimo")
 }
 
 impl Client {
@@ -107,7 +107,7 @@ impl Client {
     pub fn new() -> Result<Client> {
         let user = load_user_token().ok_or_else(|| {
             anyhow!(
-                "no Apple Music user token: set AM_USER_TOKEN or put the media-user-token cookie in {}",
+                "no Apple Music user token: set PRESTISSIMO_USER_TOKEN or put the media-user-token cookie in {}",
                 config_dir().join("user-token.txt").display()
             )
         })?;
@@ -300,18 +300,24 @@ fn short(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
+/// Whether a user token is set up (`PRESTISSIMO_USER_TOKEN` or the saved file); says nothing about
+/// whether Apple still accepts it.
+pub fn has_user_token() -> bool {
+    load_user_token().is_some()
+}
+
 fn load_user_token() -> Option<String> {
-    if let Some(t) = std::env::var("AM_USER_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
+    if let Some(t) = std::env::var("PRESTISSIMO_USER_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
         return Some(t.trim().to_string());
     }
     let t = std::fs::read_to_string(config_dir().join("user-token.txt")).ok()?;
     Some(t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// The web player's public developer token, cached in `%LOCALAPPDATA%\amtui` until a day
-/// before it expires. `AM_DEV_TOKEN` overrides it.
+/// The web player's public developer token, cached in `%LOCALAPPDATA%\prestissimo` until a day
+/// before it expires. `PRESTISSIMO_DEV_TOKEN` overrides it.
 fn dev_token(http: &ureq::Agent) -> Result<String> {
-    if let Some(t) = std::env::var("AM_DEV_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
+    if let Some(t) = std::env::var("PRESTISSIMO_DEV_TOKEN").ok().filter(|t| !t.trim().is_empty()) {
         return Ok(t.trim().to_string());
     }
     let cache = cache_dir().join("dev-token.txt");
@@ -364,7 +370,7 @@ fn scrape_dev_token(http: &ureq::Agent) -> Result<String> {
             }
         }
     }
-    bail!("no developer token found in the web player bundle; set AM_DEV_TOKEN")
+    bail!("no developer token found in the web player bundle; set PRESTISSIMO_DEV_TOKEN")
 }
 
 /// What Apple Music said about a user token (see [`Client::check_user_token`]).
@@ -377,7 +383,7 @@ pub enum TokenStatus {
 }
 
 impl Client {
-    /// A client for an explicit user token, so `am setup` can check a token before saving it.
+    /// A client for an explicit user token, so `prestissimo setup` can check a token before saving it.
     /// The developer token comes from the same cache (or the web player) as in [`Client::new`];
     /// nothing is sent with the user token until [`Client::check_user_token`].
     pub fn with_user_token(user_token: &str) -> Result<Client> {

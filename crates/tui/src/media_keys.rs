@@ -2,7 +2,7 @@
 //!
 //! Keyboard media keys, Bluetooth headset buttons and the media controls of the Windows volume
 //! flyout reach a desktop app only through SMTC, which Windows ties to a window. The console
-//! window belongs to the terminal, not to amtui, so [`start`] gives amtui a window of its own:
+//! window belongs to the terminal, not to prestissimo, so [`start`] gives prestissimo a window of its own:
 //! an invisible top-level tool window (never shown, no taskbar or Alt+Tab entry) on a thread of
 //! its own. Button presses reach the UI loop through the inbox as
 //! [`Update::MediaKey`](crate::inbox::Update::MediaKey), whichever window has the focus (a game,
@@ -16,18 +16,18 @@
 //!
 //! The loops hold them as [`LazyMediaKeys`], which start them with the first song rather than at
 //! launch: Windows may send the keyboard's play/pause key to any registered media session, and
-//! an amtui session with nothing in it (the TUI before its first song, or the headless player
-//! am-mcp starts to answer a player request such as what is playing or the queue) must not take
+//! a prestissimo session with nothing in it (the TUI before its first song, or the headless player
+//! prestissimo-mcp starts to answer a player request such as what is playing or the queue) must not take
 //! that key from the app the user paused.
 //!
 //! Two failures are possible. The window cannot be created: [`start`] returns the error. SMTC
 //! does not come up on the thread afterwards ([`start`] has returned by then, so the first song
 //! never waits for SMTC): the thread hands the reason on. [`LazyMediaKeys::on`] (the TUI) shows
-//! either on the status line; [`LazyMediaKeys::logging`] (`am --headless`, which has none) logs
+//! either on the status line; [`LazyMediaKeys::logging`] (`prestissimo --headless`, which has none) logs
 //! either.
 
 use crate::inbox::{Notifier, Update};
-use am_protocol::control::{NowPlaying, SongInfo};
+use prestissimo_protocol::control::{NowPlaying, SongInfo};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -196,7 +196,7 @@ impl Shared {
     }
 }
 
-/// Media keys and the media overlay, for as long as this lives. Dropping it takes amtui off the
+/// Media keys and the media overlay, for as long as this lives. Dropping it takes prestissimo off the
 /// overlay and ends the thread.
 #[derive(Debug)]
 pub struct MediaKeys {
@@ -294,7 +294,7 @@ impl Drop for MediaKeys {
 
 /// [`MediaKeys`] that start the first time something is in the player (a song loading, playing,
 /// paused or stopped: [`App::now_playing`](crate::App::now_playing) is Some), not before: until
-/// then amtui registers no media session that could take the play/pause key from another app
+/// then prestissimo registers no media session that could take the play/pause key from another app
 /// (see the module docs). Once started they stay up until dropped.
 pub struct LazyMediaKeys {
     state: Lazy,
@@ -331,7 +331,7 @@ impl LazyMediaKeys {
         LazyMediaKeys::new(move || start(notifier))
     }
 
-    /// [`on`](LazyMediaKeys::on) for a player with no status line (`am --headless`): `log` gets
+    /// [`on`](LazyMediaKeys::on) for a player with no status line (`prestissimo --headless`): `log` gets
     /// one line for either failure, a failed start or SMTC not coming up on the thread
     /// afterwards, and the status line gets nothing.
     pub fn logging(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static) -> LazyMediaKeys {
@@ -473,11 +473,11 @@ mod platform {
     }
 
     /// The window SMTC is tied to. A system class, so nothing to register: the window only
-    /// stands for amtui and carries our wake-ups, which the loop handles before dispatching. It
+    /// stands for prestissimo and carries our wake-ups, which the loop handles before dispatching. It
     /// is never shown (no WS_VISIBLE, no ShowWindow), and as a tool window that cannot be
     /// activated it would stay out of the taskbar and Alt+Tab even if something showed it.
     fn create_window() -> windows::core::Result<HWND> {
-        unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("amtui"), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }
+        unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("prestissimo"), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }
     }
 
     /// The thread's message loop. Blocks until a message comes: a change to show, WM_QUIT, or
@@ -507,7 +507,7 @@ mod platform {
         }
     }
 
-    /// The SMTC buttons amtui answers to.
+    /// The SMTC buttons prestissimo answers to.
     pub(super) fn media_key(button: SystemMediaTransportControlsButton) -> Option<MediaKey> {
         Some(match button {
             SystemMediaTransportControlsButton::Play => MediaKey::Play,
@@ -912,7 +912,7 @@ mod tests {
         Shared { fail_overlay: Some("SMTC is not there today".into()), ..Shared::default() }
     }
 
-    /// [`LazyMediaKeys::logging`], as `am --headless` starts them: the failure goes to its log
+    /// [`LazyMediaKeys::logging`], as `prestissimo --headless` starts them: the failure goes to its log
     /// (here a channel standing for headless.log), and nothing to the status line nobody reads.
     #[cfg(windows)]
     #[test]

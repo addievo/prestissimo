@@ -1,12 +1,13 @@
-//! am-engine: plays Apple Music natively through Windows' PlayReady (no browser engine).
+//! prestissimo-engine: plays Apple Music natively through Windows' PlayReady (no browser engine).
 //!
 //! Usage:
-//!   am-engine serve                      (driven by the am TUI over stdin/stdout)
-//!   am-engine play <song id | search terms> [--volume 0.25] [--seconds 20]
-//!   am-engine devices
+//!   prestissimo-engine serve                      (driven by the Prestissimo TUI over stdin/stdout)
+//!   prestissimo-engine play <song id | search terms> [--volume 0.25] [--seconds 20]
+//!   prestissimo-engine devices
 
-use am_apple as apple;
+use prestissimo_apple as apple;
 mod drm;
+mod fatal;
 mod hls;
 mod meter;
 mod outbox;
@@ -31,8 +32,8 @@ fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some("diag-keysystem") {
         // Diagnostic: CPU this process burns while idle after creating the PlayReady factory
         // for one key system (Windows allows one key system per process).
-        let ks = args.get(1).cloned().unwrap_or_else(|| am_media::win::playready::RECOMMENDATION.into());
-        am_media::win::ensure_com();
+        let ks = args.get(1).cloned().unwrap_or_else(|| prestissimo_media::win::playready::RECOMMENDATION.into());
+        prestissimo_media::win::ensure_com();
         let cpu = || {
             use windows::Win32::Foundation::FILETIME;
             use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -50,9 +51,9 @@ fn main() -> Result<()> {
         };
         idle("before factory");
         let t = Instant::now();
-        let f = am_media::win::playready::factory(&ks);
+        let f = prestissimo_media::win::playready::factory(&ks);
         println!("{ks:<46} factory {} in {} ms; AAC supported: {}", if f.is_ok() { "ok" } else { "FAILED" },
-            t.elapsed().as_millis(), am_media::win::playready::type_supported(&ks, "audio/mp4; codecs=\"mp4a.40.2\""));
+            t.elapsed().as_millis(), prestissimo_media::win::playready::type_supported(&ks, "audio/mp4; codecs=\"mp4a.40.2\""));
         if let Err(e) = &f {
             println!("  error: {e}");
             return Ok(());
@@ -67,7 +68,7 @@ fn main() -> Result<()> {
         let id = args.get(1).cloned().unwrap_or_else(|| "1708274783".into());
         let warm_first = args.get(2).map(String::as_str) == Some("warm");
         let t = Instant::now();
-        am_media::win::ensure_com();
+        prestissimo_media::win::ensure_com();
         let client = apple::Client::new()?;
         let drm = drm::Drm::open()?;
         eprintln!("[{:>6} ms] client and DRM module ready", t.elapsed().as_millis());
@@ -79,7 +80,7 @@ fn main() -> Result<()> {
             let mut all = client.get_range(&pl.file, pl.init.offset, pl.end_of(0) - 1)?;
             let first = all.split_off(pl.init.len as usize);
             let (tx, _rx) = std::sync::mpsc::channel();
-            let session = am_media::win::playready::session(&drm.cdm, tx)?; // no request, no license
+            let session = prestissimo_media::win::playready::session(&drm.cdm, tx)?; // no request, no license
             let p = player::Prepared {
                 catalog_id: id.clone(), playlist: pl, license: drm::License { session }, init: all, start_segment: 0, first,
                 prepared_at: Instant::now(), lookup_ms: 0, license_ms: 0, bytes_ms: 0,
@@ -119,7 +120,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("search") {
-        // `am-engine search <terms>`: the first catalogue song, as "<id>\t<artist - title>".
+        // `prestissimo-engine search <terms>`: the first catalogue song, as "<id>\t<artist - title>".
         let client = apple::Client::new()?;
         let (id, label) = client.search_song(&args[1..].join(" "))?;
         println!("{id}\t{label}");
@@ -132,7 +133,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.first().map(String::as_str) != Some("play") || args.len() < 2 {
-        bail!("usage: am-engine play <song id | search terms> [--volume 0.25] [--seconds 20]");
+        bail!("usage: prestissimo-engine play <song id | search terms> [--volume 0.25] [--seconds 20]");
     }
     let query = args[1..].join(" ");
     if meter::Meter::open().is_err() {
@@ -143,7 +144,7 @@ fn main() -> Result<()> {
     }
 
     let t = Instant::now();
-    am_media::win::ensure_com();
+    prestissimo_media::win::ensure_com();
     let client = apple::Client::new()?;
     let after_client = t.elapsed();
     let drm = drm::Drm::open()?;

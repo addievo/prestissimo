@@ -1,7 +1,7 @@
-//! The real sync source: the user's Apple Music library through am_apple's client.
+//! The real sync source: the user's Apple Music library through prestissimo_apple's client.
 
 use crate::LibrarySource;
-use am_apple::{Album, Client, Playlist, Song};
+use prestissimo_apple::{Album, Client, Playlist, Song};
 
 impl LibrarySource for Client {
     fn songs(&self, progress: &mut dyn FnMut(usize, Option<usize>)) -> anyhow::Result<Vec<Song>> {

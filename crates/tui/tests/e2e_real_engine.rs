@@ -1,24 +1,24 @@
 //! End to end through the real stack: the app's own logic (no terminal), the synced SQLite
-//! library, and the real `am-engine` process, at volume 0. Needs the Apple Music token, the
+//! library, and the real `prestissimo-engine` process, at volume 0. Needs the Apple Music token, the
 //! network and an active audio output, so it runs only by hand:
 //!
-//!   .\build.ps1 build --release -p am-engine
-//!   .\build.ps1 test --release -p am-tui --test e2e_real_engine -- --ignored --nocapture
+//!   .\build.ps1 build --release -p prestissimo-engine
+//!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine -- --ignored --nocapture
 //!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
-use am_tui::app::{CatalogState, PlayState};
-use am_tui::{App, ProcessEngine, Saved, View};
+use prestissimo_tui::app::{CatalogState, PlayState};
+use prestissimo_tui::{App, ProcessEngine, Saved, View};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
 
-fn press<C: am_tui::Catalog, E: am_tui::EngineLink>(app: &mut App<C, E>, code: KeyCode) {
+fn press<C: prestissimo_tui::Catalog, E: prestissimo_tui::EngineLink>(app: &mut App<C, E>, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     app.prepare();
 }
 
 /// Runs the app's event handling until `done` holds or `limit` passes; returns the time taken.
-fn pump<C: am_tui::Catalog, E: am_tui::EngineLink>(
+fn pump<C: prestissimo_tui::Catalog, E: prestissimo_tui::EngineLink>(
     app: &mut App<C, E>,
     limit: Duration,
     mut done: impl FnMut(&App<C, E>) -> bool,
@@ -40,15 +40,15 @@ fn pump<C: am_tui::Catalog, E: am_tui::EngineLink>(
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn launch_search_play_next_quit_with_the_real_engine() {
-    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/am-engine.exe");
-    assert!(engine_exe.exists(), "build am-engine first: {}", engine_exe.display());
-    std::env::set_var("AM_ENGINE", &engine_exe);
-    let library = am_library::open(&am_library::default_path()).expect("library");
+    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe");
+    assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
+    std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
+    let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
     let songs = library.song_count().expect("count");
     assert!(songs > 0, "sync the library first");
     // A query from the library itself: the first word of the first playable song's artist.
     let first = library
-        .songs(am_library::SongSort::Name, 0, 500)
+        .songs(prestissimo_library::SongSort::Name, 0, 500)
         .unwrap()
         .into_iter()
         .find(|s| s.catalog_id.is_some())
@@ -117,14 +117,14 @@ fn launch_search_play_next_quit_with_the_real_engine() {
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
-    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/am-engine.exe");
-    assert!(engine_exe.exists(), "build am-engine first: {}", engine_exe.display());
-    std::env::set_var("AM_ENGINE", &engine_exe);
-    let library = am_library::open(&am_library::default_path()).expect("library");
-    let (notifier, inbox) = am_tui::inbox();
+    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe");
+    assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
+    std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
+    let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
+    let (notifier, inbox) = prestissimo_tui::inbox();
     let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search });
     app.set_inbox(inbox);
-    let online = am_tui::online::start(notifier);
+    let online = prestissimo_tui::online::start(notifier);
     app.set_catalog_search(move |q| {
         let _ = online.send(q);
     });

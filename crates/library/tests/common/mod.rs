@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use am_library::{fold, Album, LibrarySource, Playlist, Song};
+use prestissimo_library::{fold, Album, LibrarySource, Playlist, Song};
 use anyhow::{bail, Result};
 
 /// Serializes the tests of one binary, so the budget measurements never share the CPU with a
@@ -118,7 +118,7 @@ impl TempDb {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "amtui-library-test-{}-{}-{n}-{nanos}",
+            "prestissimo-library-test-{}-{}-{n}-{nanos}",
             tag,
             std::process::id()
         ));

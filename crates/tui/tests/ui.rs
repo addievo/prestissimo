@@ -1,10 +1,10 @@
 //! Whole-screen tests on ratatui's TestBackend with a 50,000-song library: the wall-clock budgets
 //! the player has to meet, and what the screen shows.
 
-use am_apple::LyricLine;
-use am_protocol::{Command, Event};
-use am_tui::app::{PlayState, View};
-use am_tui::{ui, App, FakeCatalog, RecordingEngine, Saved};
+use prestissimo_apple::LyricLine;
+use prestissimo_protocol::{Command, Event};
+use prestissimo_tui::app::{PlayState, View};
+use prestissimo_tui::{ui, App, FakeCatalog, RecordingEngine, Saved};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -70,7 +70,7 @@ fn first_full_frame_is_under_50ms_from_app_construction() {
         let took = t.elapsed();
         eprintln!("first frame ({view:?}, {SONGS} songs, {W}x{H}): {took:?}");
         assert!(took < Duration::from_millis(50), "first frame of {view:?} took {took:?}");
-        assert!(find(&term, "amtui").is_some());
+        assert!(find(&term, "prestissimo").is_some());
     }
     // And the songs view really shows the top of the library.
     let catalog = FakeCatalog::demo(SONGS);
@@ -111,7 +111,7 @@ fn search_keystroke_update_plus_render_p95_under_16ms() {
     let (n, p, worst) = (times.len(), p95(times.clone()), *times.iter().max().unwrap());
     eprintln!("search keystrokes: {n}, p95 {p:?}, worst {worst:?}");
     assert!(p < Duration::from_millis(16), "per-keystroke p95 {p:?}");
-    assert_eq!(most_results, am_tui::app::SEARCH_LIMIT, "a one-letter query fills the result list");
+    assert_eq!(most_results, prestissimo_tui::app::SEARCH_LIMIT, "a one-letter query fills the result list");
     assert_eq!(app.search_query(), "electric blue");
     assert!(!app.search_results().is_empty());
     let (y, _) = find(&term, "Electric Blue").expect("results on screen");
@@ -133,7 +133,7 @@ fn paging_down_50k_songs_with_a_render_each_step_p95_under_8ms() {
     let (p, worst) = (p95(times.clone()), *times.iter().max().unwrap());
     eprintln!("PgDn x100 over {SONGS} songs: p95 {p:?}, worst {worst:?}");
     assert!(p < Duration::from_millis(8), "PgDn p95 {p:?}");
-    let rows = am_tui::ui::list_rows(H);
+    let rows = prestissimo_tui::ui::list_rows(H);
     let expected = app.catalog().all_songs()[100 * rows].name.clone();
     assert!(screen(&term).iter().any(|l| l.contains(&expected)), "row {} is on screen", 100 * rows);
 
@@ -197,7 +197,7 @@ fn playing_the_whole_50k_library_and_shuffling_it_stays_fast() {
 
 #[test]
 fn a_50k_playlist_opens_plays_and_queues_within_budget() {
-    use am_tui::Catalog;
+    use prestissimo_tui::Catalog;
     let mut app = new_app(FakeCatalog::demo(SONGS), View::Playlists);
     let mut term = terminal();
     draw(&mut term, &app);
@@ -263,7 +263,7 @@ fn an_idle_app_never_asks_for_a_redraw_or_a_tick() {
 
 // ---- what the screen shows ----
 
-fn play_first_playable(app: &mut TestApp) -> am_apple::Song {
+fn play_first_playable(app: &mut TestApp) -> prestissimo_apple::Song {
     press(app, KeyCode::Esc);
     press(app, KeyCode::Char('2'));
     let i = app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
@@ -294,7 +294,7 @@ fn now_playing_bar_shows_song_time_progress_and_volume() {
     let ratio = filled as f64 / (filled + empty) as f64;
     assert!((ratio - 0.325).abs() < 0.02, "progress {ratio}");
     // The playing row in the list is marked too.
-    assert!(s.iter().skip(3).take(am_tui::ui::list_rows(H)).any(|l| l.contains('▶') && l.contains(&song.name)));
+    assert!(s.iter().skip(3).take(prestissimo_tui::ui::list_rows(H)).any(|l| l.contains('▶') && l.contains(&song.name)));
 
     press(&mut app, KeyCode::Char(' '));
     assert_eq!(app.player().state, PlayState::Paused);
@@ -313,7 +313,7 @@ fn now_playing_bar_shows_song_time_progress_and_volume() {
 #[test]
 fn unplayable_songs_are_dimmed() {
     let songs = (0..10)
-        .map(|i| am_apple::Song {
+        .map(|i| prestissimo_apple::Song {
             catalog_id: (i != 3 && i != 7).then(|| format!("{i}")),
             name: format!("Track {i:02}"),
             artist: "Someone".into(),
@@ -406,17 +406,17 @@ type Asked = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
 
 /// Hooks up a catalogue search that only records the queries, and a real inbox; answers are sent
 /// through the returned notifier, as the search worker sends them.
-fn hook_catalog(app: &mut TestApp) -> (am_tui::Notifier, Asked) {
+fn hook_catalog(app: &mut TestApp) -> (prestissimo_tui::Notifier, Asked) {
     let asked: Asked = Default::default();
     let log = asked.clone();
     app.set_catalog_search(move |q| log.borrow_mut().push(q));
-    let (notifier, inbox) = am_tui::inbox();
+    let (notifier, inbox) = prestissimo_tui::inbox();
     app.set_inbox(inbox);
     (notifier, asked)
 }
 
-fn catalog_song(i: usize) -> am_apple::Song {
-    am_apple::Song {
+fn catalog_song(i: usize) -> prestissimo_apple::Song {
+    prestissimo_apple::Song {
         catalog_id: Some(format!("apple-{i}")),
         name: format!("Catalogue Find {i:02}"),
         artist: "Somebody Elsewhere".into(),
@@ -426,14 +426,14 @@ fn catalog_song(i: usize) -> am_apple::Song {
     }
 }
 
-fn answer(app: &mut TestApp, n: &am_tui::Notifier, query: &str, songs: Vec<am_apple::Song>) {
-    n.send(am_tui::Update::CatalogResults { query: query.into(), songs });
+fn answer(app: &mut TestApp, n: &prestissimo_tui::Notifier, query: &str, songs: Vec<prestissimo_apple::Song>) {
+    n.send(prestissimo_tui::Update::CatalogResults { query: query.into(), songs });
     app.poll_inbox();
 }
 
 /// The first list row (below the tabs, the box and the headings) containing `needle`.
 fn list_row(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
-    screen(term).iter().enumerate().skip(3).take(am_tui::ui::list_rows(H)).find(|(_, l)| l.contains(needle)).map(|(y, _)| y as u16)
+    screen(term).iter().enumerate().skip(3).take(prestissimo_tui::ui::list_rows(H)).find(|(_, l)| l.contains(needle)).map(|(y, _)| y as u16)
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     let library = ["Neon Rain", "Neon Lights", "Quiet Hours", "Paper Moon"]
         .iter()
         .enumerate()
-        .map(|(i, name)| am_apple::Song {
+        .map(|(i, name)| prestissimo_apple::Song {
             catalog_id: Some(format!("lib-{i}")),
             name: name.to_string(),
             artist: "Local Artist".into(),
@@ -471,7 +471,7 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
 
     // The answer: one of its songs is already in the library results and is not listed twice.
     let mut songs = vec![catalog_song(1)];
-    songs.push(am_apple::Song { catalog_id: Some("lib-0".into()), name: "Neon Rain".into(), ..Default::default() });
+    songs.push(prestissimo_apple::Song { catalog_id: Some("lib-0".into()), name: "Neon Rain".into(), ..Default::default() });
     songs.push(catalog_song(2));
     answer(&mut app, &n, "neon", songs);
     assert!(app.take_dirty());
@@ -501,7 +501,7 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     draw(&mut term, &app);
     assert_eq!(list_row(&term, "Apple Music"), Some(3));
     assert!(screen(&term)[1].contains("none in your library"), "{}", screen(&term)[1]);
-    n.send(am_tui::Update::CatalogFailed { query: "neonx".into(), message: "offline".into() });
+    n.send(prestissimo_tui::Update::CatalogFailed { query: "neonx".into(), message: "offline".into() });
     app.poll_inbox();
     draw(&mut term, &app);
     let s = screen(&term);
@@ -526,7 +526,7 @@ fn search_keystrokes_with_25_apple_music_songs_shown_stay_within_budget() {
 
     // The keystroke budget, each key a worst case: its library search, its catalogue request,
     // the 25-song answer for it arriving in the same pass, and the frame.
-    let catalogue: Vec<am_apple::Song> = (0..25).map(catalog_song).collect();
+    let catalogue: Vec<prestissimo_apple::Song> = (0..25).map(catalog_song).collect();
     let mut keys: Vec<KeyCode> = Vec::new();
     for text in ["e", "midnight river", "the golden heart", "zzzz qqq", "the zz", "heart qqq", "vol zz"] {
         keys.extend(text.chars().map(KeyCode::Char));

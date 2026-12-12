@@ -1,4 +1,4 @@
-//! The built am-mcp binary over real stdio: the MCP handshake is answered within 200 ms of
+//! The built prestissimo-mcp binary over real stdio: the MCP handshake is answered within 200 ms of
 //! starting the process, and the tool list is complete (and has no lyrics tool).
 
 use serde_json::{json, Value};
@@ -18,14 +18,14 @@ struct Server {
 
 impl Server {
     fn start() -> Server {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_am-mcp"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prestissimo-mcp"))
             // Never start a real player from a test.
-            .env("AM_PLAYER", "Z:\\no\\such\\am.exe")
+            .env("PRESTISSIMO_PLAYER", "Z:\\no\\such\\prestissimo.exe")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("starting am-mcp");
+            .expect("starting prestissimo-mcp");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -56,7 +56,7 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let line = self.lines.recv_timeout(left).expect("am-mcp answers");
+            let line = self.lines.recv_timeout(left).expect("prestissimo-mcp answers");
             let v: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("stdout carries only JSON-RPC: {e}: {line}"));
             if v["id"] == json!(id) {
                 return v;
@@ -89,7 +89,7 @@ impl Server {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        panic!("am-mcp did not exit when its stdin closed");
+        panic!("prestissimo-mcp did not exit when its stdin closed");
     }
 }
 
@@ -104,8 +104,8 @@ fn initialize_is_answered_within_200_ms_and_the_tools_are_all_there() {
     let mut s = Server::start();
     let init = s.initialize();
     let took = t.elapsed();
-    eprintln!("am-mcp start to initialize answered: {took:?}");
-    assert_eq!(init["result"]["serverInfo"]["name"], "amtui", "{init}");
+    eprintln!("prestissimo-mcp start to initialize answered: {took:?}");
+    assert_eq!(init["result"]["serverInfo"]["name"], "prestissimo", "{init}");
     assert!(init["result"]["capabilities"]["tools"].is_object(), "{init}");
     assert!(took < BUDGET, "the handshake took {took:?}");
 

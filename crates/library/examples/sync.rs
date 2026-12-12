@@ -1,15 +1,15 @@
 //! Syncs the real library into the default location and times searches on it.
-//! Needs the Apple Music user token (AM_USER_TOKEN or %APPDATA%\amtui\user-token.txt).
+//! Needs the Apple Music user token (PRESTISSIMO_USER_TOKEN or %APPDATA%\prestissimo\user-token.txt).
 //! Prints counts and timings only.
 
 use std::time::Instant;
 
 fn main() -> anyhow::Result<()> {
     let t = Instant::now();
-    let client = am_apple::Client::new()?;
+    let client = prestissimo_apple::Client::new()?;
     println!("client: {} ms", t.elapsed().as_millis());
-    let path = am_library::default_path();
-    let mut lib = am_library::open(&path)?;
+    let path = prestissimo_library::default_path();
+    let mut lib = prestissimo_library::open(&path)?;
     let stats = lib.sync(&client, &mut |p| {
         if p.done == 0 || p.total == Some(p.done) {
             println!("  {} {}{}", p.stage, p.done, p.total.map(|t| format!(" of {t}")).unwrap_or_default());
@@ -22,9 +22,9 @@ fn main() -> anyhow::Result<()> {
     drop(lib);
 
     let t = Instant::now();
-    let lib = am_library::open(&path)?;
+    let lib = prestissimo_library::open(&path)?;
     println!("open: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
-    let playable = lib.songs(am_library::SongSort::Name, 0, usize::MAX)?.iter().filter(|s| s.catalog_id.is_some()).count();
+    let playable = lib.songs(prestissimo_library::SongSort::Name, 0, usize::MAX)?.iter().filter(|s| s.catalog_id.is_some()).count();
     println!("playable from the catalogue: {playable} of {}", lib.song_count()?);
     let mut times = Vec::new();
     for q in ["a", "th", "lo", "the", "love", "s", "m", "ra", "beat", "you me", "i", "o"] {

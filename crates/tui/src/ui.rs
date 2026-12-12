@@ -9,7 +9,7 @@ use crate::app::{playable, App, CatalogState, Cursor, PlayState, SearchState, Vi
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::queue::Repeat;
-use am_apple::Song;
+use prestissimo_apple::Song;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -47,7 +47,7 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         return None;
     }
     if area.width < 24 || area.height < HEADER_ROWS + FOOTER_ROWS + 1 {
-        put(buf, area.x, area.y, "amtui: enlarge the window", area.width, Style::new().fg(ACCENT));
+        put(buf, area.x, area.y, "prestissimo: enlarge the window", area.width, Style::new().fg(ACCENT));
         return None;
     }
     let rows = list_rows(area.height) as u16;
@@ -175,7 +175,7 @@ fn state_symbol(state: PlayState) -> &'static str {
 // ---- header ----
 
 fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
-    let mut x = put(buf, r.x, r.y, " amtui ", r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
+    let mut x = put(buf, r.x, r.y, " prestissimo ", r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
     x += 1;
     for (i, v) in View::ALL.iter().enumerate() {
         let style = if *v == app.view {

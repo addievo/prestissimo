@@ -30,6 +30,11 @@ impl MediaPlaylist {
         let s = &self.segments[i];
         s.offset + s.len
     }
+    /// Seconds into the song at which segment `i` starts (the whole duration for `i` past the
+    /// last one).
+    pub fn start_of(&self, i: usize) -> f64 {
+        self.segments.iter().take(i).map(|s| s.duration).sum()
+    }
     /// The segment holding `position` seconds (the last one past the end, the first one before 0).
     pub fn segment_at(&self, position: f64) -> usize {
         let mut t = 0.0;
@@ -138,6 +143,10 @@ mod tests {
         assert_eq!(p.segment_at(9.98), 0);
         assert_eq!(p.segment_at(9.99), 1);
         assert_eq!(p.segment_at(500.0), 1);
+        assert_eq!(p.start_of(0), 0.0);
+        assert_eq!(p.start_of(1), 9.98458);
+        assert!((p.start_of(2) - p.duration()).abs() < 1e-9);
+        assert!((p.start_of(99) - p.duration()).abs() < 1e-9);
     }
 
     /// Largest plausible input: a 90-minute DJ mix (540 segments) parses well inside a frame.

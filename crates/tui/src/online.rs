@@ -20,7 +20,7 @@
 //! fake.
 
 use crate::inbox::{Notifier, Update};
-use am_apple::Song;
+use prestissimo_apple::Song;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -72,19 +72,19 @@ where
     }
 }
 
-/// The real catalogue: an [`am_apple::Client`], created on the first search (and tried again on
+/// The real catalogue: an [`prestissimo_apple::Client`], created on the first search (and tried again on
 /// the next search when creating it failed, say while offline). A client whose tokens Apple Music
 /// refused is dropped, so the next search reads them again (the user may have saved a new one).
 #[derive(Default)]
 pub struct AppleSearcher {
-    client: Option<am_apple::Client>,
+    client: Option<prestissimo_apple::Client>,
 }
 
 impl Searcher for AppleSearcher {
     fn search(&mut self, term: &str, limit: u32) -> Result<Vec<Song>, String> {
         let client = match self.client.take() {
             Some(c) => c,
-            None => am_apple::Client::new().map_err(|e| short_message(&e))?,
+            None => prestissimo_apple::Client::new().map_err(|e| short_message(&e))?,
         };
         let answer = client.search(term, limit).map(|r| r.songs).map_err(|e| short_message(&e));
         if answer.as_ref().err().is_none_or(|message| keeps_client(message)) {
@@ -144,24 +144,34 @@ fn http_status(text: &str) -> Option<u16> {
 }
 
 /// The worker's timing and cache size ([`Tuning::default`] in the app; tests shorten them).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Tuning {
     pub debounce: Duration,
     pub cache_queries: usize,
     pub cache_ttl: Duration,
     pub patience: Duration,
+    /// Called when Apple refuses the sign-in (or there is none): opens Apple's sign-in window.
+    /// None in tests, so a test never starts a real window.
+    pub on_sign_in_needed: Option<fn(&Notifier)>,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { debounce: DEBOUNCE, cache_queries: CACHE_QUERIES, cache_ttl: CACHE_TTL, patience: PATIENCE }
+        Tuning { debounce: DEBOUNCE, cache_queries: CACHE_QUERIES, cache_ttl: CACHE_TTL, patience: PATIENCE, on_sign_in_needed: None }
     }
+}
+
+/// Opens Apple's sign-in window from the background (quiet for a while after the user closed
+/// one); the app hears how it ended.
+fn sign_in_in_background(notifier: &Notifier) {
+    let n = notifier.clone();
+    crate::signin::request(crate::signin::Trigger::Background, move |f| n.send(Update::SignInFinished(f)));
 }
 
 /// Starts the catalogue search worker; send it queries, answers arrive through `notifier`.
 /// Its threads end when the returned sender (and every clone of it) is dropped.
 pub fn start(notifier: Notifier) -> Sender<String> {
-    start_with(AppleSearcher::default(), notifier, Tuning::default())
+    start_with(AppleSearcher::default(), notifier, Tuning { on_sign_in_needed: Some(sign_in_in_background), ..Tuning::default() })
 }
 
 /// [`start`] with another searcher and tuning (tests).
@@ -385,6 +395,11 @@ impl Coordinator {
     fn tell(&self, query: String, answer: Result<Vec<Song>, String>) {
         if query_key(&query) != self.latest {
             return;
+        }
+        if let (Err(message), Some(sign_in)) = (&answer, self.tuning.on_sign_in_needed) {
+            if !keeps_client(message) {
+                sign_in(&self.notifier);
+            }
         }
         self.notifier.send(match answer {
             Ok(songs) => Update::CatalogResults { query, songs },
@@ -782,7 +797,7 @@ mod tests {
     #[test]
     fn errors_become_a_few_words() {
         let cases = [
-            ("no Apple Music user token: set AM_USER_TOKEN or put it in C:\\x", "not signed in to Apple Music"),
+            ("no Apple Music user token: set PRESTISSIMO_USER_TOKEN or put it in C:\\x", "not signed in to Apple Music"),
             ("GET /v1/catalog/us/search: io: An existing connection was forcibly closed", "offline"),
             ("GET /v1/me/storefront: host not found", "offline"),
             ("GET /v1/catalog/us/search: timeout: global", "offline"),

@@ -8,8 +8,8 @@
 
 use crate::player::Player;
 use crate::sources::{Catalogue, Library};
-use am_apple::{Playlist, Song};
-use am_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
+use prestissimo_apple::{Playlist, Song};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -27,7 +27,7 @@ pub const RECENT_MAX: usize = 50;
 pub const PLAY_MATCHES: usize = 50;
 /// The longest search query taken.
 pub const MAX_QUERY: usize = 200;
-/// What the player's "busy" answer says (see `am_tui::control::BUSY_MESSAGE`): the request
+/// What the player's "busy" answer says (see `prestissimo_tui::control::BUSY_MESSAGE`): the request
 /// timed out but is still queued in the player and may run.
 const MAY_STILL_HAPPEN: &str = "may still take effect";
 /// The most playlists listed.
@@ -487,7 +487,7 @@ impl<P: Player, L: Library, C: Catalogue> Tools<P, L, C> {
     pub fn list_playlists(&self) -> Result<String, String> {
         let all = self.library.playlists().map_err(|e| format!("The library could not be read: {e:#}"))?;
         if all.is_empty() {
-            return Ok("Your library has no playlists (or has not been synced yet: open am once).".into());
+            return Ok("Your library has no playlists (or has not been synced yet: open Prestissimo once).".into());
         }
         let mut out = format!("Your playlists ({}):\n", all.len());
         for p in all.iter().take(MAX_PLAYLISTS) {
@@ -883,6 +883,7 @@ mod tests {
 
     #[test]
     fn the_largest_plausible_inputs_stay_within_budget() {
+        let _budget = crate::budget_lock();
         // A 50,000-song library searched for a word in every title, a 10,000-song playlist
         // played, and 10,000 playlists listed.
         let songs: Vec<Song> = (0..50_000).map(|i| song(Some(&i.to_string()), &format!("Track {i}"))).collect();

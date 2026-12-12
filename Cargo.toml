@@ -5,6 +5,8 @@ members = ["crates/apple", "crates/engine", "crates/library", "crates/mcp", "cra
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
+license = "AGPL-3.0-only"
+repository = "https://github.com/addievo/prestissimo"
 
 [workspace.dependencies]
 windows = { version = "0.62" }

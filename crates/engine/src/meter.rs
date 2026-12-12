@@ -10,7 +10,7 @@ pub struct Meter(IAudioMeterInformation);
 
 impl Meter {
     pub fn open() -> Result<Meter> {
-        am_media::win::ensure_com();
+        prestissimo_media::win::ensure_com();
         // SAFETY: COM activation of the device enumerator and the endpoint's meter.
         unsafe {
             let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -32,7 +32,7 @@ pub fn render_devices() -> Result<Vec<(String, String, bool)>> {
     use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::STGM_READ;
-    am_media::win::ensure_com();
+    prestissimo_media::win::ensure_com();
     // SAFETY: COM enumeration of audio endpoints; strings are copied out before the call returns.
     unsafe {
         let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

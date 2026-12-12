@@ -1,3 +1,16 @@
 /target
 *.token
 user-token.txt
+relay.json
+*.log
+.dev.vars
+.idea/
+.vscode/
+.claude/
+CLAUDE.local.md
+dev-token.txt
+*.db
+.env
+.env.*
+.dev.vars.*
+!.dev.vars.example
