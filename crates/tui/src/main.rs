@@ -25,7 +25,11 @@ const DEMO_SONGS: usize = 50_000;
 const RESYNC_AFTER: Duration = Duration::from_secs(60 * 60);
 
 fn main() -> anyhow::Result<()> {
-    let headless = std::env::args_os().skip(1).any(|a| a == "--headless");
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if matches!(args.first().map(String::as_str), Some("setup" | "connect")) {
+        return am_tui::setup::run(&args);
+    }
+    let headless = args.iter().any(|a| a == "--headless");
     let result = run(headless);
     if let (true, Err(e)) = (headless, &result) {
         let log = am_tui::state::local_dir().join("headless.log");
@@ -77,6 +81,13 @@ fn run(headless: bool) -> anyhow::Result<()> {
     // starts like a skip to the next track. Headless there is no cursor.
     if !headless {
         app.enable_highlight_prefetch();
+    }
+    if !headless {
+        // Search covers Apple Music's catalogue too, off the UI thread.
+        let online = am_tui::online::start(notifier.clone());
+        app.set_catalog_search(move |query| {
+            let _ = online.send(query);
+        });
     }
     if empty {
         app.set_status("Syncing your Apple Music library...");

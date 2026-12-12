@@ -14,8 +14,10 @@ pub mod engine;
 pub mod headless;
 pub mod inbox;
 pub mod media_keys;
+pub mod online;
 pub mod queue;
 pub mod rng;
+pub mod setup;
 pub mod state;
 pub mod ui;
 

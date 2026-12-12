@@ -322,6 +322,8 @@ pub struct App<C, E> {
     inbox: Option<crate::inbox::Inbox>,
     /// Starts a lyrics fetch off the UI thread; the result comes back through the inbox.
     lyrics_fetcher: Option<Box<dyn FnMut(String)>>,
+    /// Asks for an Apple Music catalogue search (answered with Update::CatalogResults).
+    catalog_search: Option<Box<dyn FnMut(String)>>,
     lyrics_requested: Option<String>,
     /// Keep the engine warm: Warm it at startup and again on a key after it exited (off in tests,
     /// where command sequences are asserted exactly; `main` turns it on).
@@ -359,6 +361,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             rng: Rng::from_clock(),
             inbox: None,
             lyrics_fetcher: None,
+            catalog_search: None,
             lyrics_requested: None,
             auto_warm: false,
             last_warm: None,
@@ -440,6 +443,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.lyrics_fetcher = Some(Box::new(fetch));
     }
 
+    /// Where catalogue searches go: the search runs elsewhere (off this thread) and answers with
+    /// [`crate::inbox::Update::CatalogResults`] or `CatalogFailed`. Without it, search covers the
+    /// library only.
+    pub fn set_catalog_search(&mut self, search: impl FnMut(String) + 'static) {
+        self.catalog_search = Some(Box::new(search));
+    }
+
+    /// Catalogue songs for `query` arrived (CATALOGUE SEARCH track fills it in).
+    fn set_catalog_results(&mut self, query: String, songs: Vec<Song>) {
+        let _ = (query, songs, &self.catalog_search);
+    }
+
+    /// The catalogue search for `query` failed (CATALOGUE SEARCH track fills it in).
+    fn catalog_search_failed(&mut self, query: String, message: String) {
+        let _ = (query, message);
+    }
+
     pub(crate) fn inbox_ref(&self) -> Option<&crate::inbox::Inbox> {
         self.inbox.as_ref()
     }
@@ -455,6 +475,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 crate::inbox::Update::Lyrics { catalog_id, lines } => self.set_lyrics(catalog_id, lines),
                 crate::inbox::Update::Status(msg) => self.set_status(msg),
+                crate::inbox::Update::CatalogResults { query, songs } => self.set_catalog_results(query, songs),
+                crate::inbox::Update::CatalogFailed { query, message } => self.catalog_search_failed(query, message),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
