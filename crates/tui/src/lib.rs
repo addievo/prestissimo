@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod autoplay;
+pub mod browse_worker;
 pub mod catalog;
 pub mod control;
 pub mod engine;
@@ -20,12 +21,17 @@ pub mod online;
 pub mod queue;
 pub mod rng;
 pub mod setup;
+pub mod sidebar;
 pub mod signin;
 pub mod launch;
 pub mod state;
 pub mod ui;
 
 pub use app::{App, View};
+/// The "more" menus, ratings and mute (a child module of `app`).
+pub use app::actions;
+/// Apple Music's pages, stations and the sidebar's keys (a child module of `app`).
+pub use app::pages;
 pub use catalog::{Catalog, FakeCatalog};
 pub use engine::{EngineLink, ProcessEngine, RecordingEngine};
 pub use inbox::{inbox, Inbox, Notifier, Update};
@@ -53,11 +59,12 @@ enum Wake {
     Engine,
 }
 
-/// Runs the player on this terminal until the user quits, with the saved volume and view from
-/// `%APPDATA%\prestissimo\state.json` (written back once they stop changing, and on quit).
+/// Runs the player on this terminal until the user quits, with the saved volume and sidebar from
+/// `%APPDATA%\prestissimo\state.json` (written back once they stop changing, and on quit). It
+/// starts on Home, as the web app does.
 pub fn run<C: Catalog, E: EngineLink>(catalog: C, engine: E) -> Result<()> {
     let path = state::state_path();
-    let app = App::new(catalog, engine, state::load(&path));
+    let app = App::new(catalog, engine, Saved { view: View::Home, ..state::load(&path) });
     run_app(app, &path)
 }
 
@@ -342,7 +349,7 @@ mod tests {
         let (mut app, mut term) = setup(100);
         let press = |app: &mut App<FakeCatalog, RecordingEngine>, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('5'));
         let i = app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
         for _ in 0..i {
             press(&mut app, KeyCode::Char('j'));

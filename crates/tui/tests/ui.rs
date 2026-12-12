@@ -24,7 +24,9 @@ fn p95(mut xs: Vec<Duration>) -> Duration {
 }
 
 fn new_app(catalog: FakeCatalog, view: View) -> TestApp {
-    let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view, ..Saved::default() }).with_seed(5);
+    // No sidebar: these screens are about the lists, at fixed columns (the sidebar has its own
+    // test below).
+    let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view, sidebar: false, ..Saved::default() }).with_seed(5);
     app.resize(W, H);
     app
 }
@@ -183,7 +185,7 @@ fn playing_the_whole_50k_library_and_shuffling_it_stays_fast() {
     let shuffle = t.elapsed();
     let t = Instant::now();
     press(&mut app, KeyCode::Char('s'));
-    press(&mut app, KeyCode::Char('5'));
+    press(&mut app, KeyCode::Char('9'));
     draw(&mut term, &app);
     let unshuffle = t.elapsed();
     eprintln!(
@@ -265,7 +267,7 @@ fn an_idle_app_never_asks_for_a_redraw_or_a_tick() {
 
 fn play_first_playable(app: &mut TestApp) -> prestissimo_apple::Song {
     press(app, KeyCode::Esc);
-    press(app, KeyCode::Char('2'));
+    press(app, KeyCode::Char('5'));
     let i = app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
     for _ in 0..i {
         press(app, KeyCode::Char('j'));
@@ -359,9 +361,9 @@ fn search_box_shows_the_caret_and_counts() {
     assert!(title.contains(" songs"), "{title}");
     term.backend_mut().assert_cursor_position((7, 1));
     press(&mut app, KeyCode::Esc);
-    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('6'));
     draw(&mut term, &app);
-    assert!(screen(&term)[0].contains("3 Albums"));
+    assert!(screen(&term)[0].contains("6 Albums"));
     assert!(screen(&term)[1].contains("Albums"));
 }
 
@@ -683,4 +685,108 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
     app.prepare();
     assert!(!app.take_dirty());
     assert!(!app.wants_tick());
+}
+
+// ---- pages of shelves (Home, New, Radio...) and the sidebar ----
+
+/// A made-up Home: a shelf of eight songs, two albums, two stations.
+fn shelf_page() -> prestissimo_apple::browse::Page {
+    use prestissimo_apple::browse::{Item, Page, Shelf, Station};
+    let song = |i: usize| prestissimo_apple::Song {
+        catalog_id: Some(format!("s{i}")),
+        name: format!("Made Up Song {i}"),
+        artist: "Made Up Singer".into(),
+        duration_ms: 180_000,
+        ..Default::default()
+    };
+    let album = |i: usize| prestissimo_apple::Album { catalog_id: Some(format!("a{i}")), name: format!("Made Up Album {i}"), artist: "Made Up Band".into(), ..Default::default() };
+    let station = |id: &str, name: &str, live: bool| Item::Station(Station { id: id.into(), name: name.into(), live, ..Default::default() });
+    Page {
+        title: "Home".into(),
+        subtitle: "Picked for a made-up listener".into(),
+        notes: String::new(),
+        shelves: vec![
+            Shelf { title: "Top Picks".into(), items: (0..8).map(|i| Item::Song(song(i))).collect() },
+            Shelf { title: "Recently Played".into(), items: (0..2).map(|i| Item::Album(album(i))).collect() },
+            Shelf { title: "Stations for You".into(), items: vec![station("ra.1", "Made Up Radio", false), station("ra.2", "Made Up Live", true)] },
+        ],
+    }
+}
+
+#[test]
+fn a_page_of_shelves_draws_beside_the_sidebar_at_100_columns_and_alone_at_80() {
+    use prestissimo_tui::pages::BrowseRequest;
+    let selected = Color::Rgb(46, 46, 58);
+    let accent = Color::Rgb(250, 45, 85);
+    for (w, with_sidebar) in [(100u16, true), (80u16, false)] {
+        let h = 30u16;
+        let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { view: View::Home, ..Saved::default() });
+        let asked: std::rc::Rc<std::cell::RefCell<Vec<BrowseRequest>>> = Default::default();
+        let log = asked.clone();
+        app.set_browse_source(move |r| log.borrow_mut().push(r));
+        let (n, inbox) = prestissimo_tui::inbox();
+        app.set_inbox(inbox);
+        app.resize(w, h);
+        assert_eq!(app.sidebar_shown(), with_sidebar, "{w} columns");
+        assert_eq!(*asked.borrow(), [BrowseRequest::Page("home".into())]);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        assert!(find(&term, "Loading...").is_some(), "{w}: loading first");
+
+        n.send(prestissimo_tui::Update::Page { key: "home".into(), page: Ok(shelf_page()) });
+        app.poll_inbox();
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        let s = screen(&term);
+        let x0 = if with_sidebar { prestissimo_tui::sidebar::WIDTH as usize } else { 0 };
+        assert!(s[0].contains("1 Home") && s[0].contains("4 Search") && s[0].contains("9 Queue"), "every tab fits: {}", s[0]);
+        if with_sidebar {
+            assert_eq!(find(&term, "Recently Added"), Some((6, 2)), "the sidebar, under its Library heading");
+            assert!(s[5].starts_with(" Library"), "{}", s[5]);
+            assert_eq!(term.backend().buffer()[(2, 1)].fg, accent, "Home is where the user is");
+            assert_eq!(term.backend().buffer()[(x0 as u16 - 1, 10)].symbol(), "│");
+        } else {
+            assert!(find(&term, "Recently Added").is_none(), "no sidebar below 100 columns");
+        }
+        // Columns, not bytes: the sidebar's border is a multi-byte character.
+        let from = |l: &str, x: usize| l.chars().skip(x).collect::<String>();
+        // The title row, the subtitle, then the shelves: a header, then the cards' two lines.
+        assert!(from(&s[1], x0).starts_with(" Home"), "{}", s[1]);
+        assert!(from(&s[2], x0).trim_start().starts_with("Picked for a made-up listener"), "{}", s[2]);
+        assert_eq!(find(&term, "Top Picks"), Some((4, x0 + 2)));
+        assert!(s[4].contains("1 of 8") && s[4].contains('─'), "{}", s[4]);
+        assert_eq!(find(&term, "Made Up Song 0"), Some((5, x0 + 2)));
+        assert_eq!(find(&term, "Made Up Song 2"), Some((5, x0 + 2 + 48)));
+        assert!(find(&term, "Made Up Song 3").is_none(), "three cards fit");
+        assert_eq!(find(&term, "Made Up Singer"), Some((6, x0 + 2)));
+        assert!(s[5].contains('›'), "more to the right: {}", s[5]);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x0 as u16 + 2, 5)].bg, selected, "the first card is selected");
+        assert_ne!(buf[(x0 as u16 + 26, 5)].bg, selected);
+        assert_eq!(find(&term, "Recently Played").map(|p| p.0), Some(8));
+        assert_eq!(find(&term, "Made Up Radio").map(|p| p.0), Some(13));
+        assert_eq!(find(&term, "Live radio").map(|p| p.0), Some(14), "a live station says so");
+
+        // Right along the shelf: it scrolls, with a mark on the left.
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Right);
+        }
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        let s = screen(&term);
+        assert_eq!(find(&term, "Made Up Song 5"), Some((5, x0 + 2 + 48)));
+        assert!(find(&term, "Made Up Song 2").is_none());
+        assert!(from(&s[5], x0).starts_with('‹'), "{}", s[5]);
+        assert!(s[4].contains("6 of 8"), "{}", s[4]);
+        // Down: the next shelf is the selected one.
+        press(&mut app, KeyCode::Down);
+        term.draw(|f| ui::render(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let (y, x) = find(&term, "Recently Played").unwrap();
+        assert_eq!(buf[(x as u16, y)].fg, accent);
+        let (y, x) = find(&term, "Top Picks").unwrap();
+        assert_ne!(buf[(x as u16, y)].fg, accent);
+        assert!(app.engine_mut().take_sent().iter().all(|c| matches!(c, Command::SetVolume { .. })), "moving plays nothing");
+    }
+    // The help bar says what the arrows do on a shelf.
+    assert!(ui::hint_line_with(false, true, 500).contains("←/→ move"));
+    assert!(!ui::hint_line_with(false, true, 500).contains("seek"));
 }

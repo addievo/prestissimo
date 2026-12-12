@@ -32,7 +32,15 @@ pub struct Client {
     pub storefront: String,
     /// State every clone of this client shares (clones fetch pages on worker threads).
     pub(crate) shared: Arc<Shared>,
+    /// Tests only: answers every API request in place of Apple (see [`Client::faked`]), so the
+    /// network glue is tested on synthetic answers and nothing is ever sent.
+    #[cfg(test)]
+    pub(crate) fake: Option<Arc<FakeApi>>,
 }
+
+/// A made-up Apple Music for tests: `(method, path, query, body)` to `(status, body)`.
+#[cfg(test)]
+pub(crate) type FakeApi = dyn Fn(&str, &str, &[(&str, &str)], Option<&Value>) -> Result<(u16, String)> + Send + Sync;
 
 /// Longest `Retry-After` honoured on HTTP 429, in seconds.
 const MAX_RETRY_AFTER_SECS: u64 = 10;
@@ -118,7 +126,15 @@ impl Client {
             .build()
             .into();
         let dev = dev_token(&http)?;
-        let mut c = Client { http, dev, user, storefront: String::new(), shared: Arc::new(Shared::new()) };
+        let mut c = Client {
+            http,
+            dev,
+            user,
+            storefront: String::new(),
+            shared: Arc::new(Shared::new()),
+            #[cfg(test)]
+            fake: None,
+        };
         c.storefront = c.api_get("/v1/me/storefront", &[])?["data"][0]["id"]
             .as_str()
             .ok_or_else(|| anyhow!("no storefront"))?
@@ -143,6 +159,55 @@ impl Client {
             .header("Referer", &format!("{ORIGIN}/"))
     }
 
+    /// One authenticated API request of any method (`GET`, `POST`, `PUT`, `DELETE`), with an
+    /// optional JSON body: the status, the body and the `Retry-After` seconds, if any. Query
+    /// parameters made only of URL-safe characters (ids, `filter[featured]`, comma lists) are
+    /// sent as they are, the way the web player sends them; anything else is percent-encoded.
+    /// No retries here (see `Client::request` in browse).
+    pub(crate) fn api_call(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(u16, String, Option<u64>)> {
+        fn add_query<B>(mut req: ureq::RequestBuilder<B>, query: &[(&str, &str)]) -> ureq::RequestBuilder<B> {
+            for (k, v) in query {
+                req = if url_safe(k) && url_safe(v) { req.query_raw(*k, *v) } else { req.query(*k, *v) };
+            }
+            req
+        }
+        #[cfg(test)]
+        if let Some(api) = &self.fake {
+            return api(method, path, query, body).map(|(status, body)| (status, body, None));
+        }
+        let url = format!("{API}{path}");
+        let sent = match method {
+            "GET" => add_query(self.authed(self.http.get(&url)), query).call(),
+            "DELETE" => add_query(self.authed(self.http.delete(&url)), query).call(),
+            "POST" | "PUT" => {
+                let req = if method == "POST" { self.http.post(&url) } else { self.http.put(&url) };
+                let req = add_query(
+                    req.header("Authorization", &format!("Bearer {}", self.dev))
+                        .header("Media-User-Token", &self.user)
+                        .header("Origin", ORIGIN)
+                        .header("Referer", &format!("{ORIGIN}/")),
+                    query,
+                );
+                match body {
+                    Some(b) => req.send_json(b),
+                    None => req.send_empty(),
+                }
+            }
+            _ => bail!("unsupported HTTP method {method}"),
+        };
+        let mut resp = sent.with_context(|| format!("{method} {path}"))?;
+        let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
+        let body = resp.body_mut().with_config().limit(64 << 20).read_to_string()?;
+        Ok((status, body, retry_after))
+    }
+
     pub fn api_get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let (status, body) = self.api_body(path, query)?;
         if status != 200 {
@@ -158,6 +223,10 @@ impl Client {
 
     /// One authenticated GET: the status, the body and the `Retry-After` seconds, if any.
     fn api_reply(&self, path: &str, query: &[(&str, &str)]) -> Result<(u16, String, Option<u64>)> {
+        #[cfg(test)]
+        if let Some(api) = &self.fake {
+            return api("GET", path, query, None).map(|(status, body)| (status, body, None));
+        }
         let mut req = self.authed(self.http.get(&format!("{API}{path}")));
         for (k, v) in query {
             req = req.query(*k, *v);
@@ -296,6 +365,12 @@ pub fn clip(s: &str, n: usize) -> String {
     s.chars().take(n).collect::<String>().replace('\n', " ")
 }
 
+/// Whether a query key or value can go into a URL as it is: letters, digits and `-._~,[]:`
+/// (no `+`, which a server reads as a space, no `&`, `=`, `#`, `%` or spaces).
+pub(crate) fn url_safe(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~,[]:".contains(&b))
+}
+
 fn short(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
@@ -398,7 +473,32 @@ impl Client {
             .build()
             .into();
         let dev = dev_token(&http)?;
-        Ok(Client { http, dev, user: user.to_string(), storefront: String::new(), shared: Arc::new(Shared::new()) })
+        Ok(Client {
+            http,
+            dev,
+            user: user.to_string(),
+            storefront: String::new(),
+            shared: Arc::new(Shared::new()),
+            #[cfg(test)]
+            fake: None,
+        })
+    }
+
+    /// Tests only: a client for `storefront` whose every API request `api` answers (no token,
+    /// no network).
+    #[cfg(test)]
+    pub(crate) fn faked(
+        storefront: &str,
+        api: impl Fn(&str, &str, &[(&str, &str)], Option<&Value>) -> Result<(u16, String)> + Send + Sync + 'static,
+    ) -> Client {
+        Client {
+            http: ureq::Agent::config_builder().build().into(),
+            dev: String::new(),
+            user: String::new(),
+            storefront: storefront.to_string(),
+            shared: Arc::new(Shared::new()),
+            fake: Some(Arc::new(api)),
+        }
     }
 
     /// One cheap request (GET /v1/me/storefront, a few hundred bytes) that tells whether Apple

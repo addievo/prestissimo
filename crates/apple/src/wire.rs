@@ -272,7 +272,11 @@ pub(crate) fn artist(r: Res<ArtistAttrs>) -> Option<Artist> {
     let id = nonempty(r.id);
     let (catalog_id, library_id) = match r.kind {
         Kind::Artist => (id, None),
-        Kind::LibraryArtist => (None, id),
+        // `relate=catalog` puts the catalogue artist's id in relationships.catalog.data[0].
+        Kind::LibraryArtist => (
+            r.relationships.and_then(|r| r.catalog).and_then(|c| c.data.into_iter().next()).and_then(|i| nonempty(i.id)),
+            id,
+        ),
         _ => return None,
     };
     Some(Artist { catalog_id, library_id, name: a.name.unwrap_or_default(), artwork: art(a.artwork) })
@@ -340,6 +344,9 @@ pub(crate) fn albums_page(body: &str) -> Result<Page<Album>> {
 }
 pub(crate) fn playlists_page(body: &str) -> Result<Page<Playlist>> {
     parse_page(body, playlist)
+}
+pub(crate) fn artists_page(body: &str) -> Result<Page<Artist>> {
+    parse_page(body, artist)
 }
 
 /// The `offset` query parameter of a `next` link such as `/v1/me/library/songs?offset=100`.

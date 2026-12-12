@@ -1,5 +1,5 @@
-//! What survives between runs (volume, the last view and whether Autoplay is on) in
-//! `%APPDATA%\prestissimo\state.json`, and where prestissimo keeps its files.
+//! What survives between runs (volume, the last view, whether Autoplay is on and whether the
+//! sidebar shows) in `%APPDATA%\prestissimo\state.json`, and where prestissimo keeps its files.
 
 use crate::app::View;
 use anyhow::{Context, Result};
@@ -12,11 +12,13 @@ pub struct Saved {
     pub view: View,
     /// Autoplay: when the queue runs out, music like its last song follows (on unless turned off).
     pub autoplay: bool,
+    /// The sidebar shows on a wide enough terminal (on unless turned off with `b`).
+    pub sidebar: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { volume: 0.5, view: View::Search, autoplay: true }
+        Saved { volume: 0.5, view: View::Search, autoplay: true, sidebar: true }
     }
 }
 
@@ -53,6 +55,9 @@ pub fn load(path: &Path) -> Saved {
     if let Some(on) = json.get("autoplay").and_then(|v| v.as_bool()) {
         saved.autoplay = on;
     }
+    if let Some(on) = json.get("sidebar").and_then(|v| v.as_bool()) {
+        saved.sidebar = on;
+    }
     saved
 }
 
@@ -61,7 +66,7 @@ pub fn save(path: &Path, saved: &Saved) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let json = serde_json::json!({ "volume": saved.volume, "view": saved.view.name(), "autoplay": saved.autoplay });
+    let json = serde_json::json!({ "volume": saved.volume, "view": saved.view.name(), "autoplay": saved.autoplay, "sidebar": saved.sidebar });
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&json)?).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
@@ -77,13 +82,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("prestissimo-state-test-{}", std::process::id()));
         let path = dir.join("state.json");
         assert_eq!(load(&path), Saved::default(), "missing file gives defaults");
-        let s = Saved { volume: 0.35, view: View::Albums, autoplay: true };
+        let s = Saved { volume: 0.35, view: View::Albums, autoplay: true, sidebar: true };
         let t = Instant::now();
         save(&path, &s).unwrap();
         assert_eq!(load(&path), s);
         assert!(t.elapsed() < Duration::from_millis(250), "save + load took {:?}", t.elapsed());
         std::fs::write(&path, r#"{"volume": 7.5, "view": "nonsense"}"#).unwrap();
-        assert_eq!(load(&path), Saved { volume: 1.0, view: View::Search, autoplay: true });
+        assert_eq!(load(&path), Saved { volume: 1.0, view: View::Search, autoplay: true, sidebar: true });
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(load(&path), Saved::default());
         let _ = std::fs::remove_dir_all(&dir);
@@ -93,7 +98,7 @@ mod tests {
     fn autoplay_round_trips_and_an_older_file_without_it_keeps_it_on() {
         let dir = std::env::temp_dir().join(format!("prestissimo-state-autoplay-test-{}", std::process::id()));
         let path = dir.join("state.json");
-        let off = Saved { volume: 0.2, view: View::Queue, autoplay: false };
+        let off = Saved { volume: 0.2, view: View::Queue, autoplay: false, sidebar: true };
         save(&path, &off).unwrap();
         assert_eq!(load(&path), off, "off survives a restart");
         let on = Saved { autoplay: true, ..off };
@@ -101,10 +106,33 @@ mod tests {
         assert_eq!(load(&path), on);
         // A state file from before Autoplay existed: everything else reads as before, Autoplay is on.
         std::fs::write(&path, r#"{"volume": 0.8, "view": "albums"}"#).unwrap();
-        assert_eq!(load(&path), Saved { volume: 0.8, view: View::Albums, autoplay: true });
+        assert_eq!(load(&path), Saved { volume: 0.8, view: View::Albums, autoplay: true, sidebar: true });
         // Not a boolean: the default.
         std::fs::write(&path, r#"{"volume": 0.8, "view": "albums", "autoplay": "no"}"#).unwrap();
         assert!(load(&path).autoplay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sidebar_choice_round_trips_and_an_older_file_without_it_shows_it() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-sidebar-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let off = Saved { volume: 0.4, view: View::Home, autoplay: true, sidebar: false };
+        save(&path, &off).unwrap();
+        assert_eq!(load(&path), off, "off survives a restart, and so does Home");
+        let on = Saved { sidebar: true, ..off };
+        save(&path, &on).unwrap();
+        assert_eq!(load(&path), on);
+        // A state file from before the sidebar existed: everything else reads as before, it shows.
+        std::fs::write(&path, r#"{"volume": 0.8, "view": "songs", "autoplay": false}"#).unwrap();
+        assert_eq!(load(&path), Saved { volume: 0.8, view: View::Songs, autoplay: false, sidebar: true });
+        // Not a boolean: the default.
+        std::fs::write(&path, r#"{"sidebar": 0}"#).unwrap();
+        assert!(load(&path).sidebar);
+        // Every view's name reads back as that view.
+        for v in View::EVERY {
+            assert_eq!(View::from_name(v.name()), Some(v));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

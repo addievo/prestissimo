@@ -74,7 +74,7 @@ impl Client {
     /// Every item of a paginated endpoint, in server order (see `collect_pages`). With
     /// `speculate`, the first few pages are requested together on the assumption that the
     /// endpoint honours `limit=100` and reports `meta.total` (the library collections do).
-    fn all_pages<T: Send>(
+    pub(crate) fn all_pages<T: Send>(
         &self,
         path: &str,
         extra: &[(&str, &str)],

@@ -49,7 +49,8 @@ fn app_on(view: View) -> TestApp {
 }
 
 fn app_with(view: View, saved: Saved) -> TestApp {
-    let mut app = App::new(catalog(), RecordingEngine::default(), Saved { view, ..saved }).with_seed(7);
+    // No sidebar: these screens are about the lists, at fixed columns.
+    let mut app = App::new(catalog(), RecordingEngine::default(), Saved { view, sidebar: false, ..saved }).with_seed(7);
     app.set_rows(10);
     app.engine_mut().take_sent();
     app
@@ -96,7 +97,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 
 /// Opens the playlist `name` in the playlists view (closing one already open).
 fn open_playlist(app: &mut TestApp, name: &str) {
-    ch(app, '4');
+    ch(app, '8');
     press(app, KeyCode::Esc);
     ch(app, 'g');
     let at = ["Mix", "Gone", "Long"].iter().position(|n| *n == name).unwrap();
@@ -109,7 +110,7 @@ fn open_playlist(app: &mut TestApp, name: &str) {
 
 /// Opens "Album {n}" in the albums view (closing one already open).
 fn open_album(app: &mut TestApp, n: usize) {
-    ch(app, '3');
+    ch(app, '6');
     press(app, KeyCode::Esc);
     ch(app, 'g');
     for _ in 0..n {
@@ -268,7 +269,7 @@ fn an_opened_list_has_its_action_line_on_top_and_keeps_the_selection_visible() {
 
 #[test]
 fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
-    let full = "/ search  enter play  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  q quit";
+    let full = "/ search  enter play  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  . more  m mute  1-9 views  tab sidebar  b sidebar  q quit";
     assert_eq!(ui::hint_line(false, 500), full);
     let open = ui::hint_line(true, 500);
     assert!(open.starts_with("/ search  enter play  P play all  S shuffle all  space pause"), "{open}");
@@ -645,7 +646,7 @@ fn the_queue_shows_autoplay_songs_under_their_header_and_the_bar_says_autoplay()
     assert!(bar.contains("autoplay") && bar.contains("vol 50%"), "{bar}");
     assert!(!s.iter().any(|l| l.contains("Autoplay ")), "no header without Autoplay songs");
     answer(&mut a, &n, "c3", vec![apple("a1"), apple("a2")]);
-    ch(&mut a, '5');
+    ch(&mut a, '9');
     let s = draw(&a, w, h);
     let row = |needle: &str| s.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} on screen:\n{}", s.join("\n")));
     let header = row("Autoplay  ");
@@ -687,7 +688,7 @@ fn a_long_queue_with_autoplay_songs_keeps_the_selected_song_on_screen() {
     assert_eq!(seeds(&asked), ["c39"]);
     answer(&mut a, &n, "c39", (0..30).map(|i| apple(&format!("a{i:02}"))).collect());
     assert_eq!(a.queue().len(), 40);
-    ch(&mut a, '5');
+    ch(&mut a, '9');
     ch(&mut a, 'g');
     // Down through the whole queue, past the header: the selected song is always on screen,
     // and it is the song the cursor is on.
@@ -724,7 +725,7 @@ fn budget_autoplay_over_a_50000_song_queue() {
     ch(&mut a, 'P');
     assert_eq!(a.queue().len(), N);
     assert!(asked.borrow().is_empty());
-    ch(&mut a, '5');
+    ch(&mut a, '9');
     ch(&mut a, 'G');
     let last = a.queue().entries().last().unwrap().song.catalog_id.clone().unwrap();
     let t = Instant::now();

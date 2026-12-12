@@ -13,6 +13,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// The "more" menus (PARITY ACTIONS track): a child module, so it works on the app's own state;
+/// re-exported as `crate::actions`.
+#[path = "actions.rs"]
+pub mod actions;
+
+/// The web app's pages, stations and the sidebar's keys (PARITY UI track): a child module, so it
+/// works on the app's own state; re-exported as `crate::pages`.
+#[path = "pages.rs"]
+pub mod pages;
+
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
@@ -43,23 +53,53 @@ pub const RETRY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
+    /// Apple Music's pages (see [`pages`]): Home, New, Radio, and the library's Recently Added,
+    /// Made for You and Artists.
+    Home,
+    New,
+    Radio,
     Search,
-    Songs,
+    RecentlyAdded,
+    Artists,
     Albums,
+    Songs,
+    MadeForYou,
     Playlists,
     Queue,
 }
 
 impl View {
-    /// In tab order: keys 1 to 5.
-    pub const ALL: [View; 5] = [View::Search, View::Songs, View::Albums, View::Playlists, View::Queue];
+    /// In tab order: keys 1 to 9.
+    pub const ALL: [View; 9] =
+        [View::Home, View::New, View::Radio, View::Search, View::Songs, View::Albums, View::Artists, View::Playlists, View::Queue];
+
+    /// Every view (the two without a key are in the sidebar).
+    pub const EVERY: [View; 11] = [
+        View::Home,
+        View::New,
+        View::Radio,
+        View::Search,
+        View::RecentlyAdded,
+        View::Artists,
+        View::Albums,
+        View::Songs,
+        View::MadeForYou,
+        View::Playlists,
+        View::Queue,
+    ];
 
     /// The persisted name.
     pub fn name(self) -> &'static str {
         match self {
+            View::Home => "home",
+            View::New => "new",
+            View::Radio => "radio",
             View::Search => "search",
-            View::Songs => "songs",
+            View::RecentlyAdded => "recently-added",
+            View::Artists => "artists",
             View::Albums => "albums",
+            View::Songs => "songs",
+            View::MadeForYou => "made-for-you",
             View::Playlists => "playlists",
             View::Queue => "queue",
         }
@@ -67,16 +107,27 @@ impl View {
 
     pub fn title(self) -> &'static str {
         match self {
+            View::Home => "Home",
+            View::New => "New",
+            View::Radio => "Radio",
             View::Search => "Search",
-            View::Songs => "Songs",
+            View::RecentlyAdded => "Recently Added",
+            View::Artists => "Artists",
             View::Albums => "Albums",
+            View::Songs => "Songs",
+            View::MadeForYou => "Made for You",
             View::Playlists => "Playlists",
             View::Queue => "Queue",
         }
     }
 
     pub fn from_name(name: &str) -> Option<View> {
-        View::ALL.into_iter().find(|v| v.name() == name)
+        View::EVERY.into_iter().find(|v| v.name() == name)
+    }
+
+    /// Whether it shows one of Apple Music's pages (see [`pages`]).
+    pub fn is_page(self) -> bool {
+        pages::root_key(self).is_some()
     }
 }
 
@@ -543,6 +594,10 @@ enum ListRef {
     Songs,
     Album,
     Playlist,
+    /// The track list of the page shown (an album's, a playlist's, an artist's library songs).
+    Page,
+    /// The songs of the shelf selected on the page shown.
+    Shelf,
 }
 
 /// A Warm is not re-sent sooner than this (the engine takes a few seconds to come up).
@@ -628,6 +683,17 @@ pub struct App<C, E> {
     /// The same songs as recordings ([`crate::autoplay::recording_key`]): nor another release of
     /// them under another catalogue id.
     played_recordings: std::collections::HashSet<(String, String)>,
+    /// The actions menu and its dialogs, the ratings cache and mute ([`actions`]).
+    pub(crate) actions: actions::Actions,
+    /// Apple Music's pages: the section pages, the navigation stack, the station playing
+    /// ([`pages`]).
+    pub(crate) pages: pages::Pages,
+    /// The sidebar (shown on a wide enough terminal unless turned off with `b`).
+    pub(crate) sidebar: crate::sidebar::Sidebar,
+    /// Terminal columns (from the last resize; 0 before one).
+    pub(crate) width: u16,
+    /// Asks for pages and station songs off this thread ([`App::set_browse_source`]).
+    browse: Option<Box<dyn FnMut(pages::BrowseRequest)>>,
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -675,9 +741,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             autoplay_resume: false,
             played: std::collections::HashSet::new(),
             played_recordings: std::collections::HashSet::new(),
+            actions: actions::Actions::default(),
+            pages: pages::Pages::default(),
+            sidebar: crate::sidebar::Sidebar::new(saved.sidebar),
+            width: 0,
+            browse: None,
         };
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
+        app.reload_sidebar_playlists();
         app.switch_view(saved.view);
         // Starts on the lists, as the tab bar and the hint say: 1 to 5 switch views at once, and
         // `/` starts a search.
@@ -704,6 +776,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The playable song under the cursor in a song list (not the album or playlist pickers,
     /// and not the queue, whose upcoming songs are prefetched anyway).
     fn highlighted_id(&self) -> Option<String> {
+        // A page: the track or the song card under the cursor.
+        if let Some(p) = self.shown_page() {
+            return p.song().filter(|s| playable(s)).and_then(|s| s.catalog_id.clone());
+        }
         let (list, i) = match self.view {
             View::Search => match &self.search.album {
                 Some(a) => (ListRef::SearchAlbum, a.open.cursor.selected),
@@ -715,6 +791,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             View::Albums => (ListRef::Album, self.albums.open.as_ref()?.cursor.selected),
             View::Playlists => (ListRef::Playlist, self.playlists.open.as_ref()?.cursor.selected),
             View::Queue => return None,
+            View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => return None,
         };
         self.list_song(list, i)?.catalog_id.clone()
     }
@@ -859,6 +936,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// nothing to ask, so every entry point can call it. Not while a long list is still being
     /// queued (the queue is not complete) or while no song can play.
     fn maybe_autoplay(&mut self) {
+        // A station plays on by itself (see [`pages`]): Autoplay stays out of its way.
+        if self.pages.station.is_some() {
+            self.maybe_station_refill();
+            return;
+        }
         if !self.autoplay || self.autoplay_source.is_none() || self.pending_fill.is_some() || self.player.halted {
             return;
         }
@@ -942,6 +1024,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.autoplay_seed = None;
         self.autoplay_pending = false;
         self.autoplay_resume = false;
+        // A station playing (or starting) is over too: the user chose something else.
+        self.pages.station = None;
     }
 
     /// Key `o`: Autoplay on or off. Off drops the Autoplay songs still to come and forgets a
@@ -965,36 +1049,39 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Opens a page by its key ("home", "new", "radio", "charts", "artist:<catalogue id>",
     /// "album:<catalogue id>", "library:recently-added", "library:artists",
-    /// "library:made-for-you"), pushing it on the navigation stack so Esc returns (PARITY UI
-    /// track fills it in; the ACTIONS track calls it for Go to Artist and Go to Album).
+    /// "library:made-for-you"), pushing it on the navigation stack so Esc returns (see
+    /// [`pages`]; the ACTIONS track calls it for Go to Artist and Go to Album). It says
+    /// "Loading..." until the page comes from the browse source.
     pub(crate) fn open_page(&mut self, key: &str) {
-        let _ = key;
+        self.open_page_labelled(key, "");
     }
 
     /// Plays an algorithmic station endlessly, or says plainly that a live one cannot be played
-    /// (PARITY UI track fills it in; the ACTIONS track calls it for Create Station).
+    /// (see [`pages`]; the ACTIONS track calls it for Create Station).
     pub(crate) fn play_station(&mut self, station: prestissimo_apple::browse::Station) {
-        let _ = station;
+        self.start_station(station);
     }
 
-    /// A page of shelves arrived (PARITY UI track fills it in).
+    /// A page of shelves arrived: the pages waiting for it show it (see [`pages`]).
     fn set_page(&mut self, key: String, page: Result<prestissimo_apple::browse::Page, String>) {
-        let _ = (key, page);
+        self.page_arrived(key, page);
     }
 
-    /// More songs for the playing station arrived (PARITY UI track fills it in).
+    /// More songs for the playing station arrived (see [`pages`]).
     fn set_station_tracks(&mut self, station_id: String, songs: Vec<Song>) {
-        let _ = (station_id, songs);
+        self.station_songs(station_id, songs);
     }
 
-    /// An action finished (PARITY ACTIONS track fills it in).
+    /// An action finished: the data the actions worker sent ahead of it (credits, a page, a
+    /// station, songs to queue) is taken in, the message goes to the status line, and a changed
+    /// library is synced again in the background (see [`actions`]).
     fn action_done(&mut self, message: String, library_changed: bool) {
-        let _ = (message, library_changed);
+        self.finish_action(message, library_changed);
     }
 
-    /// A song's rating arrived (PARITY ACTIONS track fills it in).
+    /// A song's rating arrived: cached (hearts on screen, the open menu's Favourite entry).
     fn set_song_rating(&mut self, song_id: String, rating: prestissimo_apple::browse::Rating) {
-        let _ = (song_id, rating);
+        self.rating_arrived(song_id, rating);
     }
 
     /// Apple's sign-in window closed: signed in, the song that stopped for it plays on.
@@ -1458,7 +1545,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         std::mem::take(&mut self.dirty)
     }
     pub fn saved(&self) -> Saved {
-        Saved { volume: self.volume as f64 / 100.0, view: self.view, autoplay: self.autoplay }
+        Saved { volume: self.volume as f64 / 100.0, view: self.view, autoplay: self.autoplay, sidebar: self.sidebar.on }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -1480,6 +1567,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.songs.loaded = false;
         self.albums.loaded = false;
         self.playlists.loaded = false;
+        // The sidebar lists the library's playlists too.
+        self.reload_sidebar_playlists();
         let view = self.view;
         let focused = self.search.focused;
         self.switch_view(view);
@@ -1516,7 +1605,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Sizes lists for a terminal of this size.
-    pub fn resize(&mut self, _width: u16, height: u16) {
+    pub fn resize(&mut self, width: u16, height: u16) {
+        // The width decides whether the sidebar shows and how many cards a shelf shows.
+        self.width = width;
         self.set_rows(crate::ui::list_rows(height));
     }
 
@@ -1541,16 +1632,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         self.queue_cursor.fit(self.queue.len(), rows);
         self.ensure_window();
+        // Pages and the sidebar too.
+        self.fit_pages();
         self.dirty = true;
     }
 
-    /// Work deferred to once per batch of input, before drawing: the live search.
+    /// Work deferred to once per batch of input, before drawing: the live search, and asking for
+    /// the ratings of songs the next frame shows (for their hearts).
     pub fn prepare(&mut self) {
         if self.search.dirty {
             self.run_search();
             if self.prefetch_highlight {
                 self.update_prefetch();
             }
+        }
+        if self.dirty {
+            self.request_visible_ratings();
         }
     }
 
@@ -1604,11 +1701,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.quit();
             return;
         }
-        // Alt+1 to Alt+5 switch views from anywhere, even while typing a search (where plain digits
+        // An open actions menu or dialog takes every key until it closes.
+        if self.actions_key(key.code, ctrl, alt) {
+            return;
+        }
+        // Alt+1 to Alt+9 switch views from anywhere, even while typing a search (where plain digits
         // are text: "1999", "2 Chainz").
         if alt && !ctrl {
-            if let KeyCode::Char(c @ '1'..='5') = key.code {
-                self.switch_view(View::ALL[(c as u8 - b'1') as usize]);
+            if let KeyCode::Char(c @ '1'..='9') = key.code {
+                self.go_to(View::ALL[(c as u8 - b'1') as usize]);
                 return;
             }
         }
@@ -1626,6 +1727,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // never plays a result of the previous query.
         if self.search.dirty {
             self.run_search();
+        }
+        // The sidebar (b, Tab, and its keys while it has the focus) and the page shown (moving
+        // along shelves, Enter, Esc back): see [`pages`].
+        if self.browse_key(key.code) {
+            return;
         }
         match key.code {
             KeyCode::Char('/') => self.focus_search(),
@@ -1653,7 +1759,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Char('S') => self.play_opened(true),
             KeyCode::Char('o') => self.toggle_autoplay(),
             KeyCode::Char('r') => self.cycle_repeat(),
-            KeyCode::Char(c @ '1'..='5') => self.switch_view(View::ALL[(c as u8 - b'1') as usize]),
+            KeyCode::Char('.') => self.open_actions(),
+            KeyCode::Char('m') => self.toggle_mute(),
+            KeyCode::Char(c @ '1'..='9') => self.go_to(View::ALL[(c as u8 - b'1') as usize]),
             KeyCode::Char('j') | KeyCode::Down => self.nav(Nav::Down),
             KeyCode::Char('k') | KeyCode::Up => self.nav(Nav::Up),
             KeyCode::PageDown => self.nav(Nav::PageDown),
@@ -1675,6 +1783,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// delivers a paste as key events, which [`App::handle_key`] keeps inside the box (a pasted
     /// Tab is a space there, not a way out).
     pub fn handle_paste(&mut self, text: &str) {
+        // An open dialog takes it (the new-playlist name), or ignores it.
+        if self.actions_paste(text) {
+            return;
+        }
         if !self.search_focused() {
             return;
         }
@@ -1736,6 +1848,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     fn focus_search(&mut self) {
         self.view = View::Search;
+        // A new search starts afresh: pages opened on top close.
+        self.pages.stack.clear();
+        self.sidebar.focused = false;
         self.search.focused = true;
         self.search.caret = self.search.query.len();
         // Back to the query means back to its results: an album opened from them closes.
@@ -1831,6 +1946,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             _ => {}
         }
+        // A page view's page (asked for when missing or stale), and the sidebar's cursor.
+        self.show_root(view);
         self.dirty = true;
     }
 
@@ -1956,6 +2073,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 None => self.playlists.cursor.step(nav, self.playlists.items.len(), rows),
             },
             View::Queue => self.queue_cursor.step(nav, self.queue.len(), rows),
+            // Pages move with their own keys (see [`pages`]).
+            View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => {}
         }
         self.dirty = true;
     }
@@ -1971,6 +2090,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// album's are loading, or when they could not be loaded, the screen shows a word on that
     /// instead of its action line, so `P` and `S` are not offered.)
     fn opened_list(&self) -> Option<ListRef> {
+        // A page with a track list (an album's, a playlist's, an artist's library songs).
+        if let Some(p) = self.shown_page() {
+            return p.has_tracks().then_some(ListRef::Page);
+        }
         match self.view {
             View::Search if self.search.album.as_ref().is_some_and(|a| !a.open.songs.is_empty()) => Some(ListRef::SearchAlbum),
             View::Albums if self.albums.open.is_some() => Some(ListRef::Album),
@@ -2042,6 +2165,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.update_prefetch();
                 }
             }
+            // Enter on a page is the page's (see [`pages`]).
+            View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => {}
         }
     }
 
@@ -2121,6 +2246,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ListRef::Songs => self.songs.row(i),
             ListRef::Album => self.albums.open.as_ref()?.song(i),
             ListRef::Playlist => self.playlists.open.as_ref()?.song(i),
+            ListRef::Page => self.shown_page()?.tracks.get(i).map(|s| &**s),
+            ListRef::Shelf => self.shown_page()?.shelf_song(i),
         }
     }
 
@@ -2136,6 +2263,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ListRef::SearchAlbum => shared_from(self.search.album.as_ref().map(|a| &a.open), i),
             ListRef::Album => shared_from(self.albums.open.as_ref(), i),
             ListRef::Playlist => shared_from(self.playlists.open.as_ref(), i),
+            // A page's track list is shared; a shelf's songs are copied (a shelf is short).
+            ListRef::Page => self.shown_page().map_or_else(Vec::new, |p| p.tracks.get(i..).unwrap_or_default().iter().filter(|s| playable(s)).cloned().collect()),
+            ListRef::Shelf => self.shown_page().map_or_else(Vec::new, |p| p.shelf_songs_from(i)),
             ListRef::Songs => {
                 let s = &self.songs;
                 let end = s.offset + s.window.len();
@@ -2377,6 +2507,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     fn change_volume(&mut self, delta: i16) {
+        // A volume change unmutes, as on the web.
+        self.unmute();
         let v = (self.volume as i16 + delta).clamp(0, 100) as u8;
         if v == self.volume {
             return;
@@ -2392,6 +2524,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let one = |s: Option<&Song>| s.map(|s| if playable(s) { vec![Arc::new(s.clone())] } else { Vec::new() });
         let shared = |s: Option<&Arc<Song>>| s.map(|s| if playable(s) { vec![s.clone()] } else { Vec::new() });
         let all = |songs: Vec<Song>| -> Vec<Arc<Song>> { songs.into_iter().filter(playable).map(Arc::new).collect() };
+        // A page: its song under the cursor, or the album or playlist on a shelf (see [`pages`]).
+        if self.shown_page().is_some() {
+            return self.page_selection_for_queue();
+        }
         match self.view {
             View::Search => match &self.search.album {
                 Some(a) => shared(a.open.songs.get(a.open.cursor.selected)),
@@ -2426,6 +2562,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             },
             View::Queue => None,
+            View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => None,
         }
     }
 
@@ -2452,7 +2589,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     fn remove_from_queue(&mut self) {
-        if self.view != View::Queue || self.queue.is_empty() {
+        // Not while a page covers the queue view.
+        if self.view != View::Queue || self.queue.is_empty() || !self.pages.stack.is_empty() {
             return;
         }
         if self.queue.remove(self.queue_cursor.selected) {
@@ -2604,6 +2742,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     // Autoplay's answer for this song is late: it plays on when it comes (unless
                     // the user plays something first).
                     self.autoplay_resume = self.autoplay_pending && self.autoplay_seed.as_deref() == Some(catalog_id.as_str());
+                    // A station's next songs, likewise (see [`pages`]).
+                    self.station_ran_out();
                 }
             }
             Event::NoOutputDevice => self.player.no_output = true,
@@ -2821,7 +2961,7 @@ mod tests {
     /// Songs view, Enter on row `i`.
     fn play_songs_from(app: &mut TestApp, i: usize) {
         unfocus(app);
-        ch(app, '2');
+        ch(app, '5');
         ch(app, 'g');
         for _ in 0..i {
             ch(app, 'j');
@@ -2846,7 +2986,17 @@ mod tests {
         let mut a = App::new(FakeCatalog::new((0..30).map(|i| song(i, true)).collect()), RecordingEngine::default(), Saved::default());
         a.set_rows(10);
         // Straight after the start, as the tab bar says.
-        for (c, v) in [('2', View::Songs), ('3', View::Albums), ('4', View::Playlists), ('5', View::Queue), ('1', View::Search)] {
+        for (c, v) in [
+            ('5', View::Songs),
+            ('6', View::Albums),
+            ('8', View::Playlists),
+            ('9', View::Queue),
+            ('1', View::Home),
+            ('2', View::New),
+            ('3', View::Radio),
+            ('7', View::Artists),
+            ('4', View::Search),
+        ] {
             a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
             a.prepare();
             assert_eq!(a.view(), v, "{c}");
@@ -2860,10 +3010,10 @@ mod tests {
         a.prepare();
         assert_eq!(a.search_query(), "2 song");
         // Alt+digit switches views from inside the box, and the query stays.
-        a.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        a.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT));
         a.prepare();
         assert_eq!(a.view(), View::Albums);
-        a.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        a.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::ALT));
         a.prepare();
         assert_eq!(a.view(), View::Search);
         assert_eq!(a.search_query(), "2 song");
@@ -2897,9 +3047,9 @@ mod tests {
         ch(&mut a, '3');
         assert_eq!(a.search_query(), "song 01x3");
         key(&mut a, KeyCode::Esc);
-        ch(&mut a, '3');
+        ch(&mut a, '6');
         assert_eq!(a.view(), View::Albums);
-        ch(&mut a, '1');
+        ch(&mut a, '4');
         assert_eq!(a.view(), View::Search);
         assert!(!a.search_focused(), "switching with a digit does not grab the keyboard");
     }
@@ -3465,7 +3615,7 @@ mod tests {
     fn views_switch_load_and_drill_down() {
         let mut a = app(12);
         unfocus(&mut a);
-        ch(&mut a, '3');
+        ch(&mut a, '6');
         assert_eq!(a.view(), View::Albums);
         assert_eq!(a.albums.items.len(), 3);
         key(&mut a, KeyCode::Enter);
@@ -3480,7 +3630,7 @@ mod tests {
         sent(&mut a);
         ch(&mut a, 'a');
         assert_eq!(a.queue().len(), 8, "a on an album queues all of it");
-        ch(&mut a, '5');
+        ch(&mut a, '9');
         assert_eq!(a.view(), View::Queue);
         assert_eq!(a.queue_cursor.selected, 0);
         ch(&mut a, 'G');
@@ -3506,7 +3656,7 @@ mod tests {
     fn paging_keeps_only_a_window_of_the_songs_list() {
         let mut a = app(5000);
         unfocus(&mut a);
-        ch(&mut a, '2');
+        ch(&mut a, '5');
         assert!(a.songs.window.len() < 600);
         for _ in 0..100 {
             key(&mut a, KeyCode::PageDown);
@@ -3526,7 +3676,7 @@ mod tests {
         assert!(a.has_deferred());
         assert!(a.queue().len() < 600, "only the rows in memory so far");
         assert_eq!(sent(&mut a), vec![play("c2"), prefetch(&["c3", "c4"])]);
-        ch(&mut a, '5');
+        ch(&mut a, '9');
         assert!(!a.has_deferred(), "the next key finished it first");
         assert_eq!(a.queue().len(), 4998);
         assert_eq!(a.queue().entries().last().unwrap().song.name, a.catalog().all_songs().last().unwrap().name);
@@ -3644,7 +3794,7 @@ mod tests {
         a.on_engine_event(Event::Ready { startup_ms: 1 });
         a.enable_highlight_prefetch();
         key(&mut a, KeyCode::Esc); // leave the search box (focused at start)
-        key(&mut a, KeyCode::Char('2')); // songs view, cursor on song 000
+        key(&mut a, KeyCode::Char('5')); // songs view, cursor on song 000
         assert_eq!(a.view(), View::Songs);
         sent(&mut a);
         key(&mut a, KeyCode::Down);
@@ -3665,7 +3815,7 @@ mod tests {
         a.on_engine_event(Event::Ready { startup_ms: 1 });
         a.enable_highlight_prefetch();
         key(&mut a, KeyCode::Esc);
-        key(&mut a, KeyCode::Char('2'));
+        key(&mut a, KeyCode::Char('5'));
         assert_eq!(a.view(), View::Songs);
         sent(&mut a);
         key(&mut a, KeyCode::Down); // song 001: not playable
@@ -5341,7 +5491,7 @@ mod tests {
             for _ in 0..3 {
                 a.last_warm = None; // as if WARM_RETRY had passed
                 unfocus(a);
-                for code in [KeyCode::Char('2'), KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('3'), KeyCode::Char('4'), KeyCode::Char('2'), KeyCode::Char('k')] {
+                for code in [KeyCode::Char('5'), KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('6'), KeyCode::Char('8'), KeyCode::Char('5'), KeyCode::Char('k')] {
                     key(a, code);
                 }
                 a.on_tick(Instant::now() + Duration::from_secs(60));
@@ -5381,7 +5531,7 @@ mod tests {
             // The user plays: that Play goes out (a fresh engine reads the token again), and the
             // app may act on its own again afterwards.
             unfocus(&mut a);
-            ch(&mut a, '5');
+            ch(&mut a, '9');
             key(&mut a, KeyCode::Char('g'));
             sent(&mut a);
             ch(&mut a, ' ');
@@ -5507,8 +5657,8 @@ mod tests {
                 a.last_warm = None;
                 key(&mut a, if i % 1000 < 500 { KeyCode::Char('j') } else { KeyCode::Char('k') });
                 if i % 500 == 0 {
-                    key(&mut a, KeyCode::Char('3'));
-                    key(&mut a, KeyCode::Char('2'));
+                    key(&mut a, KeyCode::Char('6'));
+                    key(&mut a, KeyCode::Char('5'));
                 }
                 a.on_tick(Instant::now());
                 a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: i as f64, duration: 200.0 });

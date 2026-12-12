@@ -89,6 +89,20 @@ prestissimo setup --no-check                           # save without asking App
 If Apple Music cannot be reached to check the token, `prestissimo setup` asks whether to save it anyway.
 The `PRESTISSIMO_USER_TOKEN` environment variable, when set, is used instead of the file.
 
+### Sign out
+
+```powershell
+prestissimo setup --sign-out
+```
+
+This deletes the saved token (`%APPDATA%\prestissimo\user-token.txt`) and the sign-in window's
+browser data (`%LOCALAPPDATA%\prestissimo\login-webview`, normally already gone once the window
+closes), and says so in one line. Nothing else changes: your settings and the local copy of your
+library stay. A player that is open keeps the token it read until you close it. If
+`PRESTISSIMO_USER_TOKEN` is set, prestissimo still uses it, and the command says so: remove the
+variable to sign out fully. The next `prestissimo setup` (or the next start of the player) signs you
+in again.
+
 ## 3. First run
 
 ```powershell

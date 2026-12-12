@@ -81,11 +81,35 @@ engine binary the first time it plays protected audio.
 
 ## Keys
 
-`1` to `5` switch views (`Alt+1` to `Alt+5` also while typing a search), `/` search, `Enter`
-play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p` next and
-previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next, `s` shuffle
-the queue, `r` repeat, `o` Autoplay, `l` lyrics, `q` quit. In an opened album or playlist, `P` plays
-all of it in order and `S` shuffles all of it.
+Prestissimo starts on Home. `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
+Artists, `8` Playlists, `9` Queue (`Alt+1` to `Alt+9` also while typing a search), `/` search,
+`Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
+next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
+`s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `q` quit. In an opened album or
+playlist, `P` plays all of it in order and `S` shuffles all of it.
+
+On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
+Radio, Search, your Library (Recently Added, Artists, Albums, Songs, Made for You), your
+playlists and the Queue. `Tab` moves between it and the list (in the search box `Tab` types a
+space, so leave the box with `Esc` first), `Up` / `Down` and `Enter` work in it, and `b` hides or
+shows it (remembered).
+
+Home, New, Radio, Charts (from New), artist and album pages are rows of shelves: `Up` / `Down`
+move between shelves, `Left` / `Right` along one, `PageUp` / `PageDown` a screen at a time.
+`Enter` plays a song (the rest of its shelf follows it), opens an album, playlist or artist, or
+plays a station; `Esc` goes back to where you came from. An album or playlist from your library
+opens as a page there too (its songs from your library), so `Esc` returns to the shelf; the
+sidebar opens your playlists in the Playlists view. An album page lists its tracks on top (`P` and
+`S` work there), then more by the artist and what else Apple suggests. A page that could not load
+says why; `r` tries again. A station starts when its first songs arrive (what plays meanwhile
+plays on), then keeps playing its songs until you play something else (Autoplay waits meanwhile);
+live radio stations cannot be played yet.
+
+`.` opens the actions menu, as the web app's "more" button does, for whatever is under the cursor
+(a song, album, playlist, artist or station) or, with nothing selected, for the playing song: Play
+Next, Play Last, Favourite, Suggest Less, Add to Library or Delete from Library (asked first: `y`
+deletes), Add to Playlist (or a new one), Go to Artist, Go to Album, Create Station, View Credits
+and Copy Link. A heart marks your Favourite songs. `m` mutes and unmutes.
 
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the

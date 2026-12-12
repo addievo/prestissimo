@@ -17,6 +17,16 @@ use ratatui::text::Span;
 use ratatui::Frame;
 use std::fmt::Write as _;
 
+/// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
+/// it draws with the helpers here.
+#[path = "actions_ui.rs"]
+mod actions_ui;
+
+/// Apple Music's pages of shelves and the sidebar (PARITY UI track): a child module, so it draws
+/// with the helpers here.
+#[path = "pages_ui.rs"]
+mod pages_ui;
+
 /// Tabs, title or search box, column headings.
 pub const HEADER_ROWS: u16 = 3;
 /// Rule, now playing, progress, status.
@@ -51,21 +61,42 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         return None;
     }
     let rows = list_rows(area.height) as u16;
+    // Song rows and the now-playing bar read the Favourite hearts from this, for this frame.
+    let _hearts = actions_ui::Hearts::lend(app);
     tabs(buf, Rect::new(area.x, area.y, area.width, 1), app);
-    let cursor = title(buf, Rect::new(area.x, area.y + 1, area.width, 1), app);
-    let body = Rect::new(area.x, area.y + 2, area.width, rows + 1);
+    // Below the tabs: the sidebar on the left of a wide enough terminal (b turns it off), then
+    // the view: its title or search box, then its list or page.
+    let mut main = Rect::new(area.x, area.y + 1, area.width, rows + 2);
+    if app.sidebar.shown_at(area.width) {
+        let w = crate::sidebar::WIDTH.min(area.width / 2);
+        pages_ui::sidebar(buf, Rect { width: w, ..main }, app);
+        main = Rect { x: main.x + w, width: main.width - w, ..main };
+    }
+    let page = app.shown_page();
+    let cursor = match page {
+        Some(p) => {
+            pages_ui::title(buf, Rect { height: 1, ..main }, app, p);
+            None
+        }
+        None => title(buf, Rect { height: 1, ..main }, app),
+    };
+    let body = Rect { y: main.y + 1, height: rows + 1, ..main };
     if app.show_lyrics {
-        if area.width >= 70 {
-            let lw = area.width * 2 / 5;
-            list(buf, Rect { width: area.width - lw, ..body }, app);
-            lyrics(buf, Rect { x: area.x + area.width - lw, width: lw, ..body }, app);
+        if body.width >= 70 {
+            let lw = body.width * 2 / 5;
+            content(buf, Rect { width: body.width - lw, ..body }, app);
+            lyrics(buf, Rect { x: body.x + body.width - lw, width: lw, ..body }, app);
         } else {
             lyrics(buf, body, app);
         }
     } else {
-        list(buf, body, app);
+        content(buf, body, app);
     }
     footer(buf, Rect::new(area.x, area.y + area.height - FOOTER_ROWS, area.width, FOOTER_ROWS), app);
+    // An open actions menu or dialog goes over everything (and has the text cursor, if any).
+    if let Some(at) = actions_ui::overlay(buf, area, app) {
+        return at;
+    }
     cursor
 }
 
@@ -175,8 +206,22 @@ fn state_symbol(state: PlayState) -> &'static str {
 // ---- header ----
 
 fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
-    let mut x = put(buf, r.x, r.y, " prestissimo ", r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
-    x += 1;
+    const BRAND: &str = " prestissimo ";
+    // Each tab is "N Title" with a space each side; the name goes first when everything fits,
+    // and on a narrow terminal the tabs close up to one space apart.
+    let labels: u16 = View::ALL.iter().map(|v| 2 + width(v.title()) as u16).sum();
+    let n = View::ALL.len() as u16;
+    let (brand, trail) = if width(BRAND) as u16 + 1 + labels + 2 * n <= r.width {
+        (true, 1)
+    } else if labels + 2 * n <= r.width {
+        (false, 1)
+    } else {
+        (false, 0)
+    };
+    let mut x = r.x;
+    if brand {
+        x = put(buf, r.x, r.y, BRAND, r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)) + 1;
+    }
     for (i, v) in View::ALL.iter().enumerate() {
         let style = if *v == app.view {
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
@@ -185,7 +230,15 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
         };
         let mut label = StackStr::new();
         let _ = write!(label, "{} {}", i + 1, v.title());
-        x = put(buf, x + 1, r.y, label.as_str(), r.right().saturating_sub(x + 1), style) + 1;
+        x = put(buf, x + 1, r.y, label.as_str(), r.right().saturating_sub(x + 1), style) + trail;
+    }
+}
+
+/// The view's list, or the page shown (see [`pages_ui`]).
+fn content<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
+    match app.shown_page() {
+        Some(p) => pages_ui::body(buf, area, app, p),
+        None => list(buf, area, app),
     }
 }
 
@@ -281,6 +334,12 @@ fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) 
         }
         View::Queue => {
             count_line(buf, "Queue", app.queue.len(), "songs");
+            None
+        }
+        // A page view's page draws its own title (see [`pages_ui`]); this only shows before it
+        // exists.
+        View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => {
+            put(buf, r.x + 1, r.y, app.view.title(), r.width.saturating_sub(1), heading);
             None
         }
     }
@@ -399,6 +458,10 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
                 queue_rows(buf, rows, q, app.queue_cursor, state, app.autoplay_on());
             }
         }
+        // A page view shows its page (see [`content`]).
+        View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => {
+            centered(buf, rows, "Loading...", Style::new().fg(DIM));
+        }
     }
 }
 
@@ -477,7 +540,11 @@ fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>,
     put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
     put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
     put(buf, c.album.0, y, &song.album, c.album.1.saturating_sub(1), side);
-    put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
+    let time_x = put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
+    // A Favourite: a heart before its time.
+    if actions_ui::loved(song) {
+        put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
+    }
 }
 
 /// The search view's rows: the library results, the "Albums" section (its header row and the
@@ -727,7 +794,7 @@ fn autoplay_header(buf: &mut Buffer, r: Rect, c: &SongCols, autoplay_on: bool) {
 /// The key hints in the help bar, in the order shown, each with its rank: when the line does not
 /// fit, the highest rank goes first (the later of equal ranks first). `P` and `S` only while an
 /// album or playlist is open.
-const HINTS: [(&str, u8, bool); 15] = [
+const HINTS: [(&str, u8, bool); 20] = [
     ("/ search", 1, false),
     ("enter play", 0, false),
     ("P play all", 2, true),
@@ -742,12 +809,27 @@ const HINTS: [(&str, u8, bool); 15] = [
     ("r repeat", 7, false),
     ("o autoplay", 8, false),
     ("l lyrics", 7, false),
+    (". more", 4, false),
+    ("m mute", 8, false),
+    ("1-9 views", 9, false),
+    ("tab sidebar", 9, false),
+    ("b sidebar", 9, false),
     ("q quit", 3, false),
 ];
+
+/// The seek hint's place in [`HINTS`]; on a shelf the arrows move along it instead, and the hint
+/// says so (as wide, so the same hints fit).
+const SEEK_HINT: usize = 6;
+const MOVE_HINT: &str = "←/→ move";
 
 /// The help bar's text for a line `max` cells wide: the hints that fit, lowest-value ones dropped
 /// first, two spaces apart.
 pub fn hint_line(list_open: bool, max: usize) -> String {
+    hint_line_with(list_open, false, max)
+}
+
+/// [`hint_line`], and `on_shelf` when a page's shelf is selected (the arrows move along it).
+pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
     const GAP: usize = 2;
     let mut shown: Vec<usize> = (0..HINTS.len()).filter(|&i| list_open || !HINTS[i].2).collect();
     let total = |shown: &[usize]| shown.iter().map(|&i| width(HINTS[i].0)).sum::<usize>() + GAP * shown.len().saturating_sub(1);
@@ -757,12 +839,12 @@ pub fn hint_line(list_open: bool, max: usize) -> String {
             shown.remove(k);
         }
     }
-    let mut line = String::with_capacity(160);
+    let mut line = String::with_capacity(200);
     for (n, &i) in shown.iter().enumerate() {
         if n > 0 {
             line.push_str("  ");
         }
-        line.push_str(HINTS[i].0);
+        line.push_str(if on_shelf && i == SEEK_HINT { MOVE_HINT } else { HINTS[i].0 });
     }
     line
 }
@@ -825,8 +907,16 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
             let _ = write!(right, "repeat {}  ", r.label());
         }
     }
-    let _ = write!(right, "vol {}% ", app.volume);
-    let right_x = put_right(buf, r.right(), y1, right.as_str(), r.x, muted);
+    if app.muted() {
+        let _ = write!(right, "muted (m) ");
+    } else {
+        let _ = write!(right, "vol {}% ", app.volume);
+    }
+    let mut right_x = put_right(buf, r.right(), y1, right.as_str(), r.x, muted);
+    // A station playing: its name, before the rest (see [`pages_ui`]).
+    if let Some(name) = app.station_name() {
+        right_x = pages_ui::station_label(buf, right_x, y1, r.x, name);
+    }
     let room = |x: u16| right_x.saturating_sub(x + 2);
     match app.queue.current() {
         None => {
@@ -836,6 +926,10 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
             let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
             let mut x = put(buf, r.x + 1, y1, state_symbol(p.state), 1, accent) + 1;
             x = put(buf, x, y1, &song.name, room(x), Style::new().add_modifier(Modifier::BOLD));
+            if actions_ui::loved(song) {
+                x = put(buf, x, y1, " ", room(x), dim);
+                x = put(buf, x, y1, actions_ui::HEART, room(x), Style::new().fg(ACCENT));
+            }
             if !song.artist.is_empty() {
                 x = put(buf, x, y1, " · ", room(x), dim);
                 x = put(buf, x, y1, &song.artist, room(x), muted);
@@ -870,7 +964,7 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
         put(buf, r.x + 1, y3, "Loading…", r.width - 1, muted);
     } else {
         let room = r.width - 1;
-        put(buf, r.x + 1, y3, &hint_line(app.list_open(), room as usize), room, dim);
+        put(buf, r.x + 1, y3, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
 }
 

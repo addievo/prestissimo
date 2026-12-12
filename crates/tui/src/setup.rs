@@ -49,6 +49,7 @@ Usage:
   prestissimo setup --check         tell whether a token is set up and Apple Music accepts it
   prestissimo setup --token-stdin   read the token from standard input, for scripts
   prestissimo setup --no-check      save the token without asking Apple Music first (offline)
+  prestissimo setup --sign-out      sign out: delete the saved token and the sign-in window's data
 ";
 
 const CONNECT_USAGE: &str = "\
@@ -106,6 +107,13 @@ pub fn run(args: &[String]) -> Result<()> {
 type Checker<'a> = dyn Fn(&str) -> Result<TokenStatus> + 'a;
 
 fn setup_command(args: &[&str]) -> Result<()> {
+    if args.contains(&"--sign-out") {
+        if args.len() > 1 {
+            bail!("`--sign-out` goes alone\n\n{SETUP_USAGE}");
+        }
+        let profile = login::Config::apple().user_data;
+        return sign_out(&token_path()?, &profile, env_token().is_some(), &mut io::stdout().lock());
+    }
     let (mut check, mut from_stdin, mut ask_apple, mut paste) = (false, false, true, false);
     for a in args {
         match *a {
@@ -165,6 +173,63 @@ pub fn token_path() -> Result<PathBuf> {
 
 fn env_token() -> Option<Secret> {
     std::env::var("PRESTISSIMO_USER_TOKEN").ok().filter(|t| !t.trim().is_empty()).map(Secret::from)
+}
+
+/// `prestissimo setup --sign-out`: deletes the saved token (`token`) and the sign-in window's browser
+/// profile (`profile`, should one be left over), then says so on one line. Nothing there is not an
+/// error. A token in `PRESTISSIMO_USER_TOKEN` cannot be deleted from here: a second line says the
+/// player still uses it.
+pub(crate) fn sign_out(token: &Path, profile: &Path, env_set: bool, out: &mut dyn Write) -> Result<()> {
+    let had_token = match fs::remove_file(token) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => bail!("Could not delete the saved token {}: {e}", token.display()),
+    };
+    match fs::remove_dir_all(profile) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => bail!("Deleted the token, but not the sign-in window's data in {}: {e}", profile.display()),
+    }
+    if had_token {
+        writeln!(out, "Signed out of Apple Music: the saved token and the sign-in window's data are deleted.")?;
+    } else {
+        writeln!(out, "Already signed out: no token is saved (the sign-in window's data is deleted too).")?;
+    }
+    if env_set {
+        writeln!(out, "PRESTISSIMO_USER_TOKEN is still set in your environment, and prestissimo uses it: remove it to sign out fully.")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod sign_out_tests {
+    use super::sign_out;
+
+    #[test]
+    fn sign_out_deletes_the_token_and_the_sign_in_profile_and_says_so_on_one_line() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-sign-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (token, profile) = (dir.join("user-token.txt"), dir.join("login-webview"));
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        std::fs::write(profile.join("Default").join("Cookies"), "made-up cookie jar").unwrap();
+        std::fs::write(&token, "made-up-token").unwrap();
+        let mut out = Vec::new();
+        sign_out(&token, &profile, false, &mut out).unwrap();
+        assert!(!token.exists() && !profile.exists(), "both are gone");
+        let said = String::from_utf8(out).unwrap();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.starts_with("Signed out of Apple Music"), "{said}");
+        assert!(!said.contains("made-up"), "never shows the token");
+
+        // Again: nothing left to delete is not an error.
+        let mut out = Vec::new();
+        sign_out(&token, &profile, true, &mut out).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        assert!(said.starts_with("Already signed out"), "{said}");
+        assert!(said.contains("PRESTISSIMO_USER_TOKEN"), "a token in the environment is still used: {said}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 pub(crate) fn apple_check(token: &str) -> Result<TokenStatus> {

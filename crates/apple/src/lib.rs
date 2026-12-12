@@ -8,9 +8,13 @@ pub mod browse;
 mod client;
 pub mod models;
 mod pages;
+mod requests;
+mod shelves;
 mod ttml;
 mod wire;
 
+#[cfg(test)]
+mod browse_tests;
 #[cfg(test)]
 mod tests;
 
