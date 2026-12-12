@@ -102,6 +102,11 @@ pub fn open(path: &Path) -> Result<Library> {
     Library::open(path)
 }
 
+/// Opens an existing library for reading only. See [`Library::open_read_only`].
+pub fn open_read_only(path: &Path) -> Result<Library> {
+    Library::open_read_only(path)
+}
+
 /// An empty library that lives in memory, for tests and previews.
 pub fn open_in_memory() -> Result<Library> {
     Library::open_in_memory()
@@ -136,6 +141,33 @@ impl Library {
             }
             opened => opened,
         }
+    }
+
+    /// Opens an existing library for reading only, for another process sharing the player's
+    /// database (am-mcp). Unlike [`Library::open`] it never creates the file, never rebuilds a
+    /// schema of another version and never moves a damaged file aside: each of those is an error
+    /// here, and the file is left exactly as it was. Reads see the player's last committed sync
+    /// (WAL), and neither side blocks the other.
+    pub fn open_read_only(path: &Path) -> Result<Library> {
+        use rusqlite::OpenFlags;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("opening the library at {} for reading", path.display()))?;
+        schema::configure_read_only(&conn)
+            .with_context(|| format!("reading the library at {}", path.display()))?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .with_context(|| format!("reading the library at {}", path.display()))?;
+        if version != schema::VERSION {
+            anyhow::bail!(
+                "the library at {} has schema version {version}, this build reads version {}; \
+                 open the amtui player once to rebuild it",
+                path.display(),
+                schema::VERSION
+            );
+        }
+        rank::register(&conn)?;
+        Ok(Library { conn })
     }
 
     fn open_file(path: &Path) -> Result<Library> {

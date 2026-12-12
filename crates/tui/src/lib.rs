@@ -56,7 +56,16 @@ pub fn run<C: Catalog, E: EngineLink>(catalog: C, engine: E) -> Result<()> {
 }
 
 /// Runs an already built app (for a startup status message, say); state is saved to `state_path`.
-pub fn run_app<C: Catalog, E: EngineLink>(mut app: App<C, E>, state_path: &Path) -> Result<()> {
+pub fn run_app<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: &Path) -> Result<()> {
+    run_app_with(app, state_path, None)
+}
+
+/// [`run_app`] that also keeps the Windows media overlay (and so the media keys) in step.
+pub fn run_app_with<C: Catalog, E: EngineLink>(
+    mut app: App<C, E>,
+    state_path: &Path,
+    media_keys: Option<&media_keys::MediaKeys>,
+) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Wake>();
     // One wake message per burst of engine events: the loop drains them all at once.
     let pending = Arc::new(AtomicBool::new(false));
@@ -92,7 +101,7 @@ pub fn run_app<C: Catalog, E: EngineLink>(mut app: App<C, E>, state_path: &Path)
                 }
             }
         })?;
-        event_loop(&mut terminal, &mut app, &rx, &pending, engine_wakes, Some(state_path)).map(|_| ())
+        event_loop(&mut terminal, &mut app, &rx, &pending, engine_wakes, Some(state_path), media_keys).map(|_| ())
     })();
     if paste {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
@@ -118,6 +127,7 @@ fn event_loop<B, C, E>(
     pending: &AtomicBool,
     engine_wakes: bool,
     state_path: Option<&Path>,
+    media_keys: Option<&media_keys::MediaKeys>,
 ) -> Result<LoopStats>
 where
     B: Backend,
@@ -136,6 +146,9 @@ where
         app.poll_engine();
         app.poll_inbox();
         app.prepare();
+        if let Some(keys) = media_keys {
+            keys.update(app.now_playing().as_ref());
+        }
         if app.take_dirty() {
             terminal.draw(|f| ui::render(f, app))?;
             stats.frames += 1;
@@ -243,7 +256,7 @@ mod tests {
             key(&tx, KeyCode::Char('q'));
         });
         let t = Instant::now();
-        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None).unwrap();
+        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
         let took = t.elapsed();
         quitter.join().unwrap();
         assert_eq!(app.search_query(), text);
@@ -275,7 +288,7 @@ mod tests {
             key(&tx, code);
         }
         drop(tx);
-        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None).unwrap();
+        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
         let plays: Vec<_> = app.engine().sent.iter().filter(|c| matches!(c, Command::Play { .. })).collect();
         assert_eq!(plays, [&Command::Play { catalog_id: "c42".into(), position: None }], "{stats:?}");
     }
@@ -299,7 +312,7 @@ mod tests {
             key(&tx, KeyCode::Char('q'));
         });
         let t = Instant::now();
-        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, Some(&path)).unwrap();
+        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, Some(&path), None).unwrap();
         let took = t.elapsed();
         presser.join().unwrap();
         let on_disk = state::load(&path);
@@ -329,7 +342,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1100));
             key(&tx, KeyCode::Char('q'));
         });
-        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None).unwrap();
+        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
         quitter.join().unwrap();
         assert!((3..=5).contains(&stats.ticks), "about four ticks a second: {stats:?}");
         assert!(stats.frames > stats.ticks, "each tick moves the bar: {stats:?}");

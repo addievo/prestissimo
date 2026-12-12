@@ -489,15 +489,238 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         })
     }
 
-    /// A media key or the Windows media overlay asked for this (MEDIA KEYS track fills it in).
+    /// A media key or the Windows media overlay asked for this: PlayPause is Space (it also stops a
+    /// load), Play and Pause never do each other's job, Stop keeps the queue, Next and Previous are
+    /// n and p.
     pub fn handle_media_key(&mut self, key: crate::inbox::MediaKey) {
-        let _ = key;
+        use crate::inbox::MediaKey;
+        // Like a key press: a long list still being queued is finished first, and the status
+        // line makes way for whatever this key has to say.
+        self.run_deferred();
+        if self.status.take().is_some() {
+            self.dirty = true;
+        }
+        let state = self.player.state;
+        match key {
+            // Exactly Space, Loading and Stopped included.
+            MediaKey::PlayPause => self.toggle_pause(),
+            // Windows sends Play or Pause for the one play/pause key, by what the overlay shows
+            // (it shows a loading song as playing), so neither ever does the other's job: Play
+            // never pauses, Pause never resumes or starts anything.
+            MediaKey::Play => {
+                if matches!(state, PlayState::Paused | PlayState::Stopped) {
+                    self.toggle_pause();
+                }
+            }
+            MediaKey::Pause => {
+                // A loading song is about to play: pausing it stops the load, as Space does.
+                if matches!(state, PlayState::Playing | PlayState::Loading) {
+                    self.toggle_pause();
+                }
+            }
+            MediaKey::Stop => {
+                // As at the end of the queue: the queue stays, and Play starts the current song
+                // again from the start.
+                if state != PlayState::Stopped && self.send(Command::Stop) {
+                    let p = &mut self.player;
+                    p.state = PlayState::Stopped;
+                    p.position = 0.0;
+                    p.shown = 0.0;
+                    p.at = None;
+                    p.report_due = None;
+                    p.last_error = None;
+                    // Reports still in flight about the song are stale: an Ended must not
+                    // advance the queue, a Playing must not bring it back.
+                    p.hold = Hold::Released;
+                    self.dirty = true;
+                }
+            }
+            MediaKey::Next => self.next(),
+            MediaKey::Previous => self.previous(),
+        }
+        self.maybe_warm();
+        if self.prefetch_highlight {
+            self.update_prefetch();
+        }
     }
 
-    /// Answers a remote-control request (MCP track fills it in).
+    /// Answers a remote-control request (am-mcp over the control pipe, see [`crate::control`]).
+    /// Each command does what its key does; what it cannot do comes back as a short message.
+    ///
+    /// `Play { songs, start }` follows the protocol to the letter: the queue becomes every
+    /// playable song of `songs`, in their order, and `songs[start]` plays (the next playable one
+    /// when it cannot), started the way Enter starts a song. The songs before it stay in the
+    /// queue, so Previous goes back to them. (Enter on a list differs only there: its queue starts
+    /// at the chosen row.) With shuffle on, the rest of the queue is shuffled behind the playing
+    /// song, as the shuffle key does; turning shuffle off restores the list's order.
     pub fn handle_control(&mut self, request: am_protocol::control::ControlRequest) -> am_protocol::control::ControlResponse {
-        let _ = request;
-        am_protocol::control::ControlResponse::Error { message: "remote control is not implemented yet".into() }
+        use am_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
+        // As before a key: a long list queued by Enter is completed first.
+        self.run_deferred();
+        match request {
+            Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
+            Req::Queue { limit } => return self.control_queue(limit),
+            _ => {}
+        }
+        // A command clears the status line, as a key does, so an engine failure it causes is the
+        // only "Engine:" message there afterwards.
+        if self.status.take().is_some() {
+            self.dirty = true;
+        }
+        let done = match request {
+            Req::Play { songs, start } => self.control_play(songs, start),
+            Req::Enqueue { songs, next } => self.control_enqueue(songs, next),
+            Req::Pause => match self.player.state {
+                PlayState::Playing | PlayState::Loading => {
+                    self.toggle_pause();
+                    Ok(())
+                }
+                PlayState::Paused => Ok(()),
+                PlayState::Stopped => Err("nothing playing".to_string()),
+            },
+            Req::Resume => match self.player.state {
+                PlayState::Paused | PlayState::Stopped => self.control_toggle(),
+                PlayState::Playing | PlayState::Loading => Ok(()),
+            },
+            Req::TogglePause => self.control_toggle(),
+            Req::Next => match self.queue.next_index(false) {
+                Some(_) => {
+                    self.next();
+                    Ok(())
+                }
+                None if self.queue.is_empty() => Err("the queue is empty".to_string()),
+                None => Err("end of the queue".to_string()),
+            },
+            Req::Previous => {
+                if self.queue.current().is_none() {
+                    Err("nothing playing".to_string())
+                } else {
+                    self.previous();
+                    Ok(())
+                }
+            }
+            Req::Seek { seconds } => self.control_seek(seconds),
+            Req::SetVolume { percent } => {
+                if percent > 100 {
+                    Err("volume must be 0 to 100 percent".to_string())
+                } else {
+                    self.change_volume(percent as i16 - self.volume as i16);
+                    Ok(())
+                }
+            }
+            Req::NowPlaying | Req::Queue { .. } => Ok(()),
+        };
+        match done {
+            Err(message) => Resp::Error { message },
+            Ok(()) => match self.status.as_deref() {
+                Some(s) if s.starts_with("Engine: ") => Resp::Error { message: s.to_string() },
+                _ => Resp::Ok,
+            },
+        }
+    }
+
+    /// A control-protocol song as the queue holds it; None when it has no catalogue id to play.
+    fn control_song(info: am_protocol::control::SongInfo) -> Option<Arc<Song>> {
+        let catalog_id = info.catalog_id.filter(|id| !id.trim().is_empty())?;
+        Some(Arc::new(Song {
+            catalog_id: Some(catalog_id),
+            name: info.name,
+            artist: info.artist,
+            album: info.album,
+            duration_ms: info.duration_ms,
+            ..Song::default()
+        }))
+    }
+
+    /// Play (see [`App::handle_control`]): the queue becomes every playable song given, in order,
+    /// and `songs[start]` (or the next playable song after it) plays.
+    fn control_play(&mut self, songs: Vec<am_protocol::control::SongInfo>, start: usize) -> Result<(), String> {
+        if start >= songs.len() && !songs.is_empty() {
+            return Err(format!("start {start} is past the end of the list ({} songs)", songs.len()));
+        }
+        let playable = |s: &am_protocol::control::SongInfo| s.catalog_id.as_deref().is_some_and(|id| !id.trim().is_empty());
+        // The playing song's place in the queue: the playable songs before it.
+        let before = songs[..start.min(songs.len())].iter().filter(|s| playable(s)).count();
+        let Some(first) = songs.iter().skip(start).find(|s| playable(s)) else {
+            return Err(if before == 0 { "no playable songs".to_string() } else { format!("no playable song from start {start} on") });
+        };
+        let (id, duration_ms) = (first.catalog_id.clone().unwrap_or_default(), first.duration_ms);
+        self.pending_fill = None;
+        // Start the audio before building the queue, as Enter does.
+        self.begin_play(id, duration_ms, None, true);
+        // `control_song` keeps exactly the songs `playable` counts, so `before` indexes the queue.
+        let queue: Vec<Arc<Song>> = songs.into_iter().filter_map(Self::control_song).collect();
+        if before > 0 && self.queue.shuffle() {
+            // Built in list order first, so that turning shuffle off restores it; then shuffled
+            // around the playing song exactly as the shuffle key does.
+            self.queue.replace(Vec::<Arc<Song>>::new(), &mut self.rng);
+            self.queue.set_shuffle(false, &mut self.rng);
+            self.queue.replace(queue, &mut self.rng);
+            self.queue.jump(before);
+            self.queue.set_shuffle(true, &mut self.rng);
+        } else {
+            // With `before` 0 this is Enter's queue exactly (shuffle keeps the first song first).
+            self.queue.replace(queue, &mut self.rng);
+            self.queue.jump(before);
+        }
+        self.queue_cursor.fit(self.queue.len(), self.rows);
+        self.update_prefetch();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Enqueue: like `A` (after the current song) or `a` (at the end) on these songs.
+    fn control_enqueue(&mut self, songs: Vec<am_protocol::control::SongInfo>, next: bool) -> Result<(), String> {
+        let songs: Vec<Arc<Song>> = songs.into_iter().filter_map(Self::control_song).collect();
+        let what = match songs.as_slice() {
+            [] => return Err("no playable songs".to_string()),
+            [one] => format!("\"{}\"", one.name),
+            many => format!("{} songs", many.len()),
+        };
+        if next {
+            self.queue.insert_next(songs);
+            self.status = Some(format!("Playing next: {what}"));
+        } else {
+            self.queue.add(songs);
+            self.status = Some(format!("Added to the queue: {what}"));
+        }
+        self.queue_cursor.fit(self.queue.len(), self.rows);
+        self.update_prefetch();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Space, except that an empty queue is an error rather than a hint on the status line.
+    fn control_toggle(&mut self) -> Result<(), String> {
+        if self.player.state == PlayState::Stopped && self.queue.is_empty() {
+            return Err("the queue is empty".to_string());
+        }
+        self.toggle_pause();
+        Ok(())
+    }
+
+    /// Seek to an absolute position (clamped to the song), like the arrow keys do.
+    fn control_seek(&mut self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() {
+            return Err("seconds must be a number".to_string());
+        }
+        match self.player.state {
+            PlayState::Stopped => Err("nothing playing".to_string()),
+            PlayState::Loading => Err("the song is still loading".to_string()),
+            PlayState::Playing | PlayState::Paused => {
+                self.seek_to(seconds);
+                Ok(())
+            }
+        }
+    }
+
+    /// The queue from the current song on (from the start when nothing is current), at most `limit`.
+    fn control_queue(&self, limit: usize) -> am_protocol::control::ControlResponse {
+        let pos = self.queue.pos();
+        let songs: Vec<am_protocol::control::SongInfo> =
+            self.queue.entries().get(pos.unwrap_or(0)..).unwrap_or_default().iter().take(limit).map(|e| song_info(&e.song)).collect();
+        let current = (pos.is_some() && !songs.is_empty()).then_some(0);
+        am_protocol::control::ControlResponse::Queue { current, songs }
     }
 
     /// Pins the shuffle order (tests).
@@ -2399,6 +2622,547 @@ mod tests {
             Command::Prefetch { catalog_ids } => !catalog_ids.iter().any(|id| id == "c1"),
             _ => true,
         }));
+    }
+
+    // ---- remote control (handle_control) ----
+
+    mod remote_control {
+        use super::*;
+        use am_protocol::control::{ControlRequest as Req, ControlResponse as Resp, SongInfo};
+
+        fn info(i: usize, playable: bool) -> SongInfo {
+            SongInfo {
+                catalog_id: playable.then(|| format!("c{i}")),
+                name: format!("Song {i:03}"),
+                artist: format!("Artist {}", i % 3),
+                album: format!("Album {}", i / 4),
+                duration_ms: 200_000,
+            }
+        }
+
+        fn infos(range: std::ops::Range<usize>) -> Vec<SongInfo> {
+            range.map(|i| info(i, true)).collect()
+        }
+
+        fn err(message: &str) -> Resp {
+            Resp::Error { message: message.into() }
+        }
+
+        fn queue_ids(a: &TestApp) -> Vec<String> {
+            a.queue().entries().iter().map(|e| e.song.catalog_id.clone().unwrap()).collect()
+        }
+
+        #[test]
+        fn play_replaces_the_queue_with_the_list_and_starts_songs_start_like_enter() {
+            let mut a = app(5);
+            a.set_status("an old message");
+            let list: Vec<SongInfo> = (10..16).map(|i| info(i, i != 12)).collect();
+            assert_eq!(a.handle_control(Req::Play { songs: list.clone(), start: 1 }), Resp::Ok);
+            assert_eq!(cur(&a), "c11");
+            assert_eq!(queue_ids(&a), ["c10", "c11", "c13", "c14", "c15"], "the whole list, unplayable songs left out");
+            assert_eq!(a.queue().pos(), Some(1), "songs[start] is current");
+            assert_eq!(sent(&mut a), vec![play("c11"), prefetch(&["c13", "c14"])]);
+            assert_eq!(a.player().state, PlayState::Loading);
+            assert_eq!(a.player().duration, 200.0);
+            assert_eq!(a.status(), None, "a command clears the status line, as a key does");
+            let np = a.now_playing().unwrap();
+            assert_eq!((np.song.name.as_str(), np.song.artist.as_str(), np.state.as_str()), ("Song 011", "Artist 2", "loading"));
+
+            // Starting on an unplayable song plays the next playable one.
+            assert_eq!(a.handle_control(Req::Play { songs: list.clone(), start: 2 }), Resp::Ok);
+            assert_eq!(cur(&a), "c13");
+            assert_eq!(queue_ids(&a), ["c10", "c11", "c13", "c14", "c15"]);
+            assert_eq!(a.queue().pos(), Some(2));
+            sent(&mut a);
+
+            assert_eq!(a.handle_control(Req::Play { songs: Vec::new(), start: 0 }), err("no playable songs"));
+            assert_eq!(a.handle_control(Req::Play { songs: list.clone(), start: 6 }), err("start 6 is past the end of the list (6 songs)"));
+            let none = vec![info(1, false), SongInfo { catalog_id: Some(" ".into()), ..info(2, true) }];
+            assert_eq!(a.handle_control(Req::Play { songs: none, start: 0 }), err("no playable songs"));
+            let only_before = vec![info(1, true), info(2, false)];
+            assert_eq!(a.handle_control(Req::Play { songs: only_before, start: 1 }), err("no playable song from start 1 on"));
+            assert!(sent(&mut a).is_empty(), "a refused Play sends nothing");
+            assert_eq!(cur(&a), "c13", "and leaves the queue alone");
+        }
+
+        #[test]
+        fn previous_after_play_with_a_later_start_goes_back_into_the_list() {
+            let mut a = app(3);
+            assert_eq!(a.handle_control(Req::Play { songs: infos(20..25), start: 3 }), Resp::Ok);
+            assert_eq!(cur(&a), "c23");
+            assert_eq!(sent(&mut a), vec![play("c23"), prefetch(&["c24"])]);
+            match a.handle_control(Req::Queue { limit: 10 }) {
+                Resp::Queue { current: Some(0), songs } => assert_eq!(songs.len(), 2, "from the current song on: c23, c24"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(a.handle_control(Req::Previous), Resp::Ok);
+            assert_eq!(cur(&a), "c22");
+            assert_eq!(sent(&mut a)[0], play("c22"));
+            assert_eq!(a.handle_control(Req::Previous), Resp::Ok);
+            assert_eq!(a.handle_control(Req::Previous), Resp::Ok);
+            assert_eq!(cur(&a), "c20", "back to the first song given");
+        }
+
+        #[test]
+        fn play_with_shuffle_on_plays_songs_start_and_keeps_the_list_order_for_shuffle_off() {
+            let mut a = app(3);
+            unfocus(&mut a);
+            ch(&mut a, 's');
+            assert!(a.queue().shuffle());
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Play { songs: infos(30..40), start: 4 }), Resp::Ok);
+            assert_eq!(cur(&a), "c34");
+            assert_eq!(a.queue().pos(), Some(0), "the playing song leads, as the shuffle key makes it");
+            let mut ids = queue_ids(&a);
+            assert_ne!(ids[1..], ["c30", "c31", "c32", "c33", "c35", "c36", "c37", "c38", "c39"], "the rest is shuffled");
+            ids.sort();
+            assert_eq!(ids, (30..40).map(|i| format!("c{i}")).collect::<Vec<_>>(), "every song given is queued");
+            assert_eq!(sent(&mut a)[0], play("c34"));
+            ch(&mut a, 's');
+            assert!(!a.queue().shuffle());
+            assert_eq!(queue_ids(&a), (30..40).map(|i| format!("c{i}")).collect::<Vec<_>>(), "shuffle off: the list's order");
+            assert_eq!(cur(&a), "c34");
+            assert_eq!(a.queue().pos(), Some(4));
+        }
+
+        #[test]
+        fn play_finishes_a_pending_long_list_first_so_none_of_it_leaks_into_the_new_queue() {
+            let mut a = app(2_000);
+            play_songs_from(&mut a, 0);
+            assert!(a.has_deferred(), "the rest of the library is queued after the frame");
+            assert_eq!(a.handle_control(Req::Play { songs: infos(5_000..5_003), start: 0 }), Resp::Ok);
+            assert!(!a.has_deferred());
+            assert_eq!(queue_ids(&a), ["c5000", "c5001", "c5002"]);
+        }
+
+        #[test]
+        fn enqueue_adds_next_or_at_the_end_and_prefetches() {
+            let mut a = app(10);
+            play_songs_from(&mut a, 8); // queue: c8, c9
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Enqueue { songs: vec![info(20, true), info(21, false)], next: false }), Resp::Ok);
+            assert_eq!(queue_ids(&a), ["c8", "c9", "c20"]);
+            assert_eq!(a.status(), Some("Added to the queue: \"Song 020\""));
+            assert_eq!(sent(&mut a), vec![prefetch(&["c9", "c20"])]);
+            assert_eq!(a.handle_control(Req::Enqueue { songs: infos(30..32), next: true }), Resp::Ok);
+            assert_eq!(queue_ids(&a), ["c8", "c30", "c31", "c9", "c20"]);
+            assert_eq!(a.status(), Some("Playing next: 2 songs"));
+            assert_eq!(sent(&mut a), vec![prefetch(&["c30", "c31"])]);
+            assert_eq!(cur(&a), "c8", "the playing song stays");
+            assert_eq!(a.handle_control(Req::Enqueue { songs: vec![info(40, false)], next: true }), err("no playable songs"));
+            assert_eq!(a.handle_control(Req::Enqueue { songs: Vec::new(), next: false }), err("no playable songs"));
+            assert_eq!(a.queue().len(), 5);
+        }
+
+        #[test]
+        fn songs_queued_on_an_empty_queue_wait_until_resume_plays_the_first() {
+            let mut a = app(3);
+            assert_eq!(a.handle_control(Req::Enqueue { songs: infos(40..42), next: false }), Resp::Ok);
+            assert_eq!(a.player().state, PlayState::Stopped);
+            assert!(a.now_playing().is_none());
+            assert!(sent(&mut a).is_empty(), "queueing alone plays nothing");
+            assert_eq!(a.handle_control(Req::Resume), Resp::Ok);
+            assert_eq!(cur(&a), "c40");
+            assert_eq!(sent(&mut a)[0], play("c40"));
+        }
+
+        #[test]
+        fn pause_resume_and_toggle_act_like_space() {
+            let mut a = app(3);
+            assert_eq!(a.handle_control(Req::Pause), err("nothing playing"));
+            assert_eq!(a.handle_control(Req::Resume), err("the queue is empty"));
+            assert_eq!(a.handle_control(Req::TogglePause), err("the queue is empty"));
+            assert_eq!(a.status(), None, "errors go to the caller, not the status line");
+            play_songs_from(&mut a, 0);
+            playing(&mut a, "c0", 10.0);
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Resume), Resp::Ok);
+            assert!(sent(&mut a).is_empty(), "resuming what plays is a no-op");
+            assert_eq!(a.handle_control(Req::Pause), Resp::Ok);
+            assert_eq!(a.player().state, PlayState::Paused);
+            assert_eq!(a.handle_control(Req::Pause), Resp::Ok);
+            assert_eq!(sent(&mut a), vec![Command::Pause], "pausing twice pauses once");
+            assert_eq!(a.handle_control(Req::Resume), Resp::Ok);
+            assert_eq!(a.player().state, PlayState::Playing);
+            assert_eq!(a.handle_control(Req::TogglePause), Resp::Ok);
+            assert_eq!(a.handle_control(Req::TogglePause), Resp::Ok);
+            assert_eq!(sent(&mut a), vec![Command::Resume, Command::Pause, Command::Resume]);
+            // Pausing a song still loading stops the load, as space does.
+            assert_eq!(a.handle_control(Req::Next), Resp::Ok);
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Pause), Resp::Ok);
+            assert_eq!(sent(&mut a), vec![Command::Stop]);
+            assert_eq!(a.player().state, PlayState::Paused);
+        }
+
+        #[test]
+        fn next_and_previous_move_through_the_queue_and_say_why_they_cannot() {
+            let mut a = app(3);
+            assert_eq!(a.handle_control(Req::Next), err("the queue is empty"));
+            assert_eq!(a.handle_control(Req::Previous), err("nothing playing"));
+            play_songs_from(&mut a, 0);
+            playing(&mut a, "c0", 0.0);
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Next), Resp::Ok);
+            assert_eq!(cur(&a), "c1");
+            assert_eq!(sent(&mut a), vec![play("c1"), prefetch(&["c2"])]);
+            assert_eq!(a.handle_control(Req::Next), Resp::Ok);
+            assert_eq!(a.handle_control(Req::Next), err("end of the queue"));
+            assert_eq!(cur(&a), "c2");
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Previous), Resp::Ok);
+            assert_eq!(cur(&a), "c1");
+            assert_eq!(sent(&mut a)[0], play("c1"));
+            // Late in a song, previous restarts it.
+            playing(&mut a, "c1", 0.0);
+            a.on_engine_event(Event::Position { catalog_id: "c1".into(), position: 42.0, duration: 200.0 });
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Previous), Resp::Ok);
+            assert_eq!(cur(&a), "c1");
+            assert_eq!(sent(&mut a), vec![Command::Seek { position: 0.0 }]);
+        }
+
+        #[test]
+        fn seek_is_absolute_and_clamped_and_set_volume_is_checked() {
+            let mut a = app(3);
+            assert_eq!(a.handle_control(Req::Seek { seconds: 10.0 }), err("nothing playing"));
+            play_songs_from(&mut a, 0);
+            assert_eq!(a.handle_control(Req::Seek { seconds: 10.0 }), err("the song is still loading"));
+            playing(&mut a, "c0", 0.0);
+            sent(&mut a);
+            assert_eq!(a.handle_control(Req::Seek { seconds: 42.5 }), Resp::Ok);
+            assert_eq!(a.player().shown, 42.5);
+            assert_eq!(a.handle_control(Req::Seek { seconds: 1e9 }), Resp::Ok);
+            assert_eq!(a.handle_control(Req::Seek { seconds: -5.0 }), Resp::Ok);
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(a.handle_control(Req::Seek { seconds: bad }), err("seconds must be a number"));
+            }
+            assert_eq!(
+                sent(&mut a),
+                vec![Command::Seek { position: 42.5 }, Command::Seek { position: 200.0 }, Command::Seek { position: 0.0 }]
+            );
+
+            assert_eq!(a.handle_control(Req::SetVolume { percent: 30 }), Resp::Ok);
+            assert_eq!(a.handle_control(Req::SetVolume { percent: 30 }), Resp::Ok);
+            assert_eq!(a.handle_control(Req::SetVolume { percent: 101 }), err("volume must be 0 to 100 percent"));
+            assert_eq!(a.handle_control(Req::SetVolume { percent: 0 }), Resp::Ok);
+            assert_eq!(sent(&mut a), vec![Command::SetVolume { volume: 0.3 }, Command::SetVolume { volume: 0.0 }]);
+            assert_eq!(a.volume_percent(), 0);
+            assert_eq!(a.now_playing().unwrap().volume_percent, 0);
+        }
+
+        #[test]
+        fn now_playing_and_queue_report_without_touching_anything() {
+            let mut a = app(10);
+            assert_eq!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: None });
+            assert_eq!(a.handle_control(Req::Queue { limit: 10 }), Resp::Queue { current: None, songs: Vec::new() });
+            play_songs_from(&mut a, 2);
+            a.handle_control(Req::Next);
+            a.set_status("keep me");
+            sent(&mut a);
+            match a.handle_control(Req::NowPlaying) {
+                Resp::NowPlaying { now: Some(np) } => {
+                    assert_eq!(np.song.catalog_id.as_deref(), Some("c3"));
+                    assert_eq!(np.state, "loading");
+                }
+                other => panic!("{other:?}"),
+            }
+            match a.handle_control(Req::Queue { limit: 3 }) {
+                Resp::Queue { current: Some(0), songs } => {
+                    let ids: Vec<_> = songs.iter().map(|s| s.catalog_id.clone().unwrap()).collect();
+                    assert_eq!(ids, ["c3", "c4", "c5"]);
+                    assert_eq!(songs[0].name, "Song 003");
+                    assert_eq!(songs[0].duration_ms, 200_000);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(a.handle_control(Req::Queue { limit: 0 }), Resp::Queue { current: None, songs: Vec::new() });
+            match a.handle_control(Req::Queue { limit: 100 }) {
+                Resp::Queue { songs, .. } => assert_eq!(songs.len(), 7, "c3 to c9"),
+                other => panic!("{other:?}"),
+            }
+            assert!(sent(&mut a).is_empty());
+            assert_eq!(a.status(), Some("keep me"), "queries leave the status line alone");
+        }
+
+        #[test]
+        fn an_engine_that_cannot_start_makes_the_command_an_error() {
+            let mut a = app(3);
+            a.engine_mut().fail_with = Some("no engine here".into());
+            assert_eq!(a.handle_control(Req::Play { songs: infos(0..2), start: 0 }), err("Engine: no engine here"));
+            assert_eq!(a.player().state, PlayState::Stopped);
+            a.engine_mut().fail_with = None;
+            assert_eq!(a.handle_control(Req::Resume), Resp::Ok);
+            assert_eq!(a.player().state, PlayState::Loading);
+        }
+
+        #[test]
+        fn the_largest_plausible_requests_stay_within_budget() {
+            let mut a = app(10);
+            // A whole 50,000-song library played from the top, a 10,000-song playlist queued at
+            // the end, and a thousand status polls.
+            let all = infos(0..50_000);
+            let more = infos(50_000..60_000);
+            let t = Instant::now();
+            assert_eq!(a.handle_control(Req::Play { songs: all, start: 0 }), Resp::Ok);
+            let play_took = t.elapsed();
+            let t = Instant::now();
+            assert_eq!(a.handle_control(Req::Enqueue { songs: more, next: false }), Resp::Ok);
+            for _ in 0..1_000 {
+                assert!(matches!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: Some(_) }));
+            }
+            match a.handle_control(Req::Queue { limit: 500 }) {
+                Resp::Queue { songs, .. } => assert_eq!(songs.len(), 500),
+                other => panic!("{other:?}"),
+            }
+            let rest_took = t.elapsed();
+            assert_eq!(a.queue().len(), 60_000);
+            eprintln!("Play of 50,000 songs: {play_took:?}; 10,000 queued, 1,000 polls and a 500-song queue: {rest_took:?}");
+            assert!(play_took < Duration::from_millis(150), "a 50,000-song Play took {play_took:?}");
+            assert!(rest_took < Duration::from_millis(150), "the rest took {rest_took:?}");
+        }
+    }
+
+    // ---- media keys and the Windows media overlay ----
+
+    use crate::inbox::MediaKey as Mk;
+
+    fn media(app: &mut TestApp, k: Mk) {
+        app.handle_media_key(k);
+        app.prepare();
+    }
+
+    /// `a` got a key and `b` the matching media key, after the same history: both must have sent
+    /// the same commands and ended up in the same place. Returns the commands.
+    fn same_as_key(a: &mut TestApp, b: &mut TestApp, step: &str) -> Vec<Command> {
+        let cmds = sent(a);
+        assert_eq!(cmds, sent(b), "{step}: commands");
+        assert_eq!(a.player().state, b.player().state, "{step}: state");
+        assert_eq!(a.player().shown, b.player().shown, "{step}: position");
+        assert_eq!(a.player().hold, b.player().hold, "{step}: hold");
+        assert_eq!(cur(a), cur(b), "{step}: current song");
+        assert_eq!(a.queue().pos(), b.queue().pos(), "{step}: queue position");
+        assert_eq!(a.queue().len(), b.queue().len(), "{step}: queue length");
+        assert_eq!(a.status(), b.status(), "{step}: status");
+        cmds
+    }
+
+    /// The same engine event for both apps.
+    fn both(a: &mut TestApp, b: &mut TestApp, ev: Event) {
+        let step = format!("{ev:?}");
+        a.on_engine_event(ev.clone());
+        b.on_engine_event(ev);
+        same_as_key(a, b, &step);
+    }
+
+    fn space_and_play_pause(a: &mut TestApp, b: &mut TestApp, step: &str) -> Vec<Command> {
+        ch(a, ' ');
+        media(b, Mk::PlayPause);
+        same_as_key(a, b, step)
+    }
+
+    #[test]
+    fn media_play_pause_toggles_exactly_like_space() {
+        let (mut a, mut b) = (app(3), app(3));
+        unfocus(&mut a);
+        unfocus(&mut b);
+        let cmds = space_and_play_pause(&mut a, &mut b, "nothing queued");
+        assert!(cmds.is_empty());
+        assert!(b.status().unwrap().contains("queue is empty"), "{:?}", b.status());
+
+        play_songs_from(&mut a, 0);
+        play_songs_from(&mut b, 0);
+        same_as_key(&mut a, &mut b, "enter");
+        assert_eq!(b.player().state, PlayState::Loading);
+        let cmds = space_and_play_pause(&mut a, &mut b, "while loading");
+        assert_eq!(cmds, vec![Command::Stop], "the load is stopped, not paused");
+        assert_eq!(b.player().state, PlayState::Paused);
+        let cmds = space_and_play_pause(&mut a, &mut b, "paused before it started");
+        assert_eq!(cmds, vec![play("c0")]);
+
+        both(&mut a, &mut b, Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        both(&mut a, &mut b, Event::Position { catalog_id: "c0".into(), position: 12.5, duration: 200.0 });
+        assert_eq!(space_and_play_pause(&mut a, &mut b, "playing"), vec![Command::Pause]);
+        assert_eq!(space_and_play_pause(&mut a, &mut b, "paused"), vec![Command::Resume]);
+        assert_eq!(b.player().state, PlayState::Playing);
+
+        // Paused, then the engine idles out: it plays again from where it was.
+        assert_eq!(space_and_play_pause(&mut a, &mut b, "pause again"), vec![Command::Pause]);
+        both(&mut a, &mut b, Event::Paused { catalog_id: "c0".into(), position: 12.5 });
+        both(&mut a, &mut b, Event::Exiting { reason: "idle".into() });
+        let cmds = space_and_play_pause(&mut a, &mut b, "paused on a stopped engine");
+        assert_eq!(cmds, vec![Command::Play { catalog_id: "c0".into(), position: Some(12.5) }, prefetch(&["c1", "c2"])]);
+
+        // Played to the end of the queue: Stopped, with the last song still current.
+        for id in ["c0", "c1", "c2"] {
+            both(&mut a, &mut b, Event::Playing { catalog_id: id.into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+            both(&mut a, &mut b, Event::Ended { catalog_id: id.into() });
+        }
+        assert_eq!(b.player().state, PlayState::Stopped);
+        assert_eq!(cur(&b), "c2");
+        let cmds = space_and_play_pause(&mut a, &mut b, "stopped with a current song");
+        assert_eq!(cmds.first(), Some(&play("c2")), "it plays the current song: {cmds:?}");
+        assert_eq!(b.player().state, PlayState::Loading);
+    }
+
+    #[test]
+    fn media_play_and_pause_never_do_each_others_job() {
+        let mut a = app(3);
+        unfocus(&mut a);
+        media(&mut a, Mk::Pause);
+        assert!(sent(&mut a).is_empty());
+        assert_eq!(a.status(), None, "nothing to pause, nothing to say");
+        media(&mut a, Mk::Play);
+        assert!(sent(&mut a).is_empty());
+        assert!(a.status().unwrap().contains("queue is empty"));
+
+        play_songs_from(&mut a, 0);
+        sent(&mut a);
+        media(&mut a, Mk::Play);
+        assert!(sent(&mut a).is_empty(), "already starting");
+        assert_eq!(a.player().state, PlayState::Loading);
+        media(&mut a, Mk::Pause);
+        assert_eq!(sent(&mut a), vec![Command::Stop], "a loading song is stopped, as Space does");
+        assert_eq!(a.player().state, PlayState::Paused);
+        media(&mut a, Mk::Pause);
+        assert!(sent(&mut a).is_empty(), "Pause never resumes");
+        media(&mut a, Mk::Play);
+        assert_eq!(sent(&mut a), vec![play("c0")]);
+        playing(&mut a, "c0", 0.0);
+        media(&mut a, Mk::Play);
+        assert!(sent(&mut a).is_empty(), "Play never pauses");
+        assert_eq!(a.player().state, PlayState::Playing);
+        media(&mut a, Mk::Pause);
+        assert_eq!(sent(&mut a), vec![Command::Pause]);
+        assert_eq!(a.player().state, PlayState::Paused);
+        media(&mut a, Mk::Pause);
+        assert!(sent(&mut a).is_empty());
+        assert_eq!(a.player().state, PlayState::Paused);
+        media(&mut a, Mk::Play);
+        assert_eq!(sent(&mut a), vec![Command::Resume]);
+        assert_eq!(a.player().state, PlayState::Playing);
+    }
+
+    #[test]
+    fn media_stop_stops_keeps_the_queue_and_ignores_stale_reports() {
+        let mut a = app(3);
+        media(&mut a, Mk::Stop);
+        assert!(sent(&mut a).is_empty(), "nothing to stop");
+
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 0.0);
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 30.0, duration: 200.0 });
+        sent(&mut a);
+        media(&mut a, Mk::Stop);
+        assert_eq!(sent(&mut a), vec![Command::Stop]);
+        assert_eq!(a.player().state, PlayState::Stopped);
+        assert_eq!(a.player().shown, 0.0);
+        assert!(!a.wants_tick(), "no 4 Hz timer once stopped");
+        assert_eq!((cur(&a), a.queue().len()), ("c0".to_string(), 3), "the queue stays");
+        assert_eq!(a.now_playing().unwrap().state, "stopped");
+
+        // Reports the engine sent before it took the Stop are stale: no advance, no comeback.
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 30.25, duration: 200.0 });
+        a.on_engine_event(Event::Ended { catalog_id: "c0".into() });
+        playing(&mut a, "c0", 30.5);
+        assert!(sent(&mut a).is_empty());
+        assert_eq!(cur(&a), "c0");
+        assert_eq!(a.player().state, PlayState::Stopped);
+        assert_eq!(a.player().shown, 0.0);
+        media(&mut a, Mk::Stop);
+        assert!(sent(&mut a).is_empty(), "already stopped");
+
+        // Play starts the current song again from the start (the next songs did not change).
+        media(&mut a, Mk::PlayPause);
+        assert_eq!(sent(&mut a), vec![play("c0")]);
+        assert_eq!(a.player().state, PlayState::Loading);
+        media(&mut a, Mk::Stop);
+        assert_eq!(sent(&mut a), vec![Command::Stop], "a load is stopped too");
+        assert_eq!(a.player().state, PlayState::Stopped);
+        media(&mut a, Mk::Play);
+        assert_eq!(sent(&mut a), vec![play("c0")]);
+
+        // Paused on an engine that idled out: stopping just forgets the position.
+        playing(&mut a, "c0", 0.0);
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 40.0, duration: 200.0 });
+        media(&mut a, Mk::Pause);
+        a.on_engine_event(Event::Exiting { reason: "idle".into() });
+        sent(&mut a);
+        media(&mut a, Mk::Stop);
+        assert_eq!(a.player().state, PlayState::Stopped);
+        sent(&mut a);
+        media(&mut a, Mk::Play);
+        assert_eq!(sent(&mut a), vec![play("c0"), prefetch(&["c1", "c2"])], "from the start, on a fresh engine");
+
+        // An engine that cannot take the Stop leaves playback as it was, and says so.
+        playing(&mut a, "c0", 1.0);
+        a.engine_mut().fail_with = Some("pipe closed".into());
+        media(&mut a, Mk::Stop);
+        assert_eq!(a.player().state, PlayState::Playing);
+        assert!(a.status().unwrap().contains("pipe closed"), "{:?}", a.status());
+    }
+
+    #[test]
+    fn media_next_and_previous_do_exactly_what_n_and_p_do() {
+        let (mut a, mut b) = (app(4), app(4));
+        unfocus(&mut a);
+        unfocus(&mut b);
+        let step = |a: &mut TestApp, b: &mut TestApp, c: char, what: &str| {
+            ch(a, c);
+            media(b, if c == 'n' { Mk::Next } else { Mk::Previous });
+            same_as_key(a, b, what)
+        };
+        assert!(step(&mut a, &mut b, 'n', "next, nothing queued").is_empty());
+        assert!(step(&mut a, &mut b, 'p', "previous, nothing queued").is_empty());
+
+        play_songs_from(&mut a, 0);
+        play_songs_from(&mut b, 0);
+        same_as_key(&mut a, &mut b, "enter");
+        assert_eq!(step(&mut a, &mut b, 'n', "next")[0], play("c1"));
+        both(&mut a, &mut b, Event::Playing { catalog_id: "c1".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        both(&mut a, &mut b, Event::Position { catalog_id: "c1".into(), position: 10.0, duration: 200.0 });
+        assert_eq!(step(&mut a, &mut b, 'p', "previous past 3 s"), vec![Command::Seek { position: 0.0 }]);
+        assert_eq!(step(&mut a, &mut b, 'p', "previous at the start")[0], play("c0"));
+        assert_eq!(cur(&b), "c0");
+        for i in 1..4 {
+            assert_eq!(step(&mut a, &mut b, 'n', "next again")[0], play(&format!("c{i}")));
+        }
+        assert!(step(&mut a, &mut b, 'n', "next at the end").is_empty());
+        assert_eq!(b.status(), Some("End of the queue"));
+
+        // Stopped at the end of the queue: previous plays the song before.
+        both(&mut a, &mut b, Event::Playing { catalog_id: "c3".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        both(&mut a, &mut b, Event::Ended { catalog_id: "c3".into() });
+        assert_eq!(b.player().state, PlayState::Stopped);
+        assert_eq!(step(&mut a, &mut b, 'p', "previous while stopped")[0], play("c2"));
+    }
+
+    #[test]
+    fn a_media_key_storm_on_a_50000_song_queue_stays_fast() {
+        // Largest plausible input: the whole 50,000-song library queued from the songs list
+        // (the rest of it queued by the first key), then 10,000 presses as fast as a held key
+        // or a scripted headset can send them.
+        let mut a = app(50_000);
+        play_songs_from(&mut a, 0);
+        assert!(a.has_deferred(), "the rest of the library is queued once the frame is up");
+        let t = Instant::now();
+        media(&mut a, Mk::Next);
+        assert_eq!(a.queue().len(), 50_000, "a media key finishes the deferred queue first");
+        for _ in 1..5_000 {
+            media(&mut a, Mk::Next);
+        }
+        for _ in 0..2_500 {
+            media(&mut a, Mk::Previous);
+        }
+        for _ in 0..2_500 {
+            media(&mut a, Mk::PlayPause);
+        }
+        let took = t.elapsed();
+        assert_eq!(a.queue().pos(), Some(2_500));
+        let id = cur(&a);
+        let last_play = a.engine().sent.iter().rev().find(|c| matches!(c, Command::Play { .. }));
+        assert_eq!(last_play, Some(&play(&id)), "the last Play is for the current song");
+        assert!(took < Duration::from_millis(500), "10,000 media keys took {took:?}");
     }
 }
 

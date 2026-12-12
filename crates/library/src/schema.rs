@@ -128,6 +128,21 @@ pub fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Connection settings for a read-only connection: no journal mode change (that is a write) and
+/// `query_only` as a second lock on top of the read-only open.
+pub fn configure_read_only(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA query_only = 1;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 268435456;",
+    )
+    .context("configuring a read-only library connection")?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.set_prepared_statement_cache_capacity(48);
+    Ok(())
+}
+
 /// Creates the schema when the stored version differs (a new file has version 0).
 pub fn ensure(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
