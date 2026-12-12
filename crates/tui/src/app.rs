@@ -2,7 +2,7 @@
 //! binding. No terminal and no clock reads beyond stamping engine events, so all of it runs under
 //! unit tests with a fake catalogue and a recording engine.
 
-use crate::catalog::Catalog;
+use crate::catalog::{album_key, Catalog};
 use crate::engine::EngineLink;
 use crate::queue::{Queue, Repeat};
 use crate::rng::Rng;
@@ -15,12 +15,17 @@ use std::time::{Duration, Instant};
 
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
+/// Most library albums the search view's "Albums" section shows for one query.
+pub const ALBUM_RESULTS: usize = 25;
 pub const SEEK_STEP: f64 = 5.0;
 pub const VOLUME_STEP: i16 = 5;
 /// Previous restarts the song instead once it has played this long (seconds).
 pub const RESTART_AFTER: f64 = 3.0;
 /// How many upcoming songs the engine warms.
 pub const PREFETCH_AHEAD: usize = 2;
+/// Rows an opened album or playlist gives to its action line ("▶ Play (P)   ⤮ Shuffle (S)"),
+/// above its column headings: it shows this many fewer songs than other lists.
+pub const ACTION_ROWS: usize = 1;
 /// Rows kept around the visible part of the songs list, each side.
 const WINDOW_MARGIN: usize = 256;
 const ALBUM_PAGE: usize = 2000;
@@ -139,6 +144,15 @@ impl Cursor {
     }
 }
 
+/// Which of Apple Music's `albums` the library holds ([`Catalog::owned_albums`]); empty when
+/// that cannot be told, and then only the album results shown are left out.
+fn owned_albums<C: Catalog>(catalog: &C, albums: &[Album]) -> Vec<bool> {
+    if albums.is_empty() {
+        return Vec::new();
+    }
+    catalog.owned_albums(albums).unwrap_or_default()
+}
+
 /// Only songs with a catalogue id can be played.
 pub fn playable(song: &Song) -> bool {
     song.catalog_id.is_some()
@@ -155,9 +169,12 @@ fn shared_from<T>(open: Option<&Opened<T>>, i: usize) -> Vec<Arc<Song>> {
     o.songs.get(i..).unwrap_or_default().iter().filter(|s| playable(s)).cloned().collect()
 }
 
-/// The search view's list is one list of rows: the library results, then (while a catalogue
-/// search is hooked up and the query is long enough) the "Apple Music" section: a header row and
-/// the catalogue songs. The cursor indexes these rows and never rests on the header.
+/// The search view's list is one list of rows: the library results; then, when library albums
+/// match, the "Albums" section (a header row and up to [`ALBUM_RESULTS`] albums); then, while a
+/// catalogue search is hooked up and the query is long enough, the "Apple Music" section (a
+/// header row, the catalogue songs and, when Apple Music found albums too, a second header and
+/// those albums). The cursor indexes these rows and never rests on a header. Enter on an album
+/// opens it in place of the rows ([`SearchState::album`]) until Esc.
 #[derive(Debug, Default)]
 pub struct SearchState {
     pub query: String,
@@ -166,9 +183,14 @@ pub struct SearchState {
     pub focused: bool,
     /// Library songs matching the query.
     pub results: Vec<Song>,
+    /// Library albums matching the query (the "Albums" section), best first.
+    pub albums: Vec<Album>,
     pub cursor: Cursor,
-    /// Apple Music catalogue songs for the query, below the library results.
+    /// Apple Music catalogue songs and albums for the query, below the library results.
     pub catalog: CatalogSection,
+    /// An album opened from the rows, listed in their place. The rows' cursor stays where it
+    /// was, so Esc returns to it.
+    pub album: Option<SearchAlbum>,
     /// The query changed and results are stale; searched once per batch of keys.
     dirty: bool,
 }
@@ -196,6 +218,15 @@ pub struct CatalogSection {
     raw: Vec<Song>,
     /// What the section lists: `raw` without the songs already among the library results.
     pub songs: Vec<Song>,
+    /// Apple Music's albums as they came (after the songs); None until they came.
+    raw_albums: Option<Vec<Album>>,
+    /// Per album of `raw_albums`, whether the library holds it (anywhere, not only among the
+    /// album results shown): [`Catalog::owned_albums`], asked when the albums come and again
+    /// when the library reloads. Empty when that failed.
+    owned: Vec<bool>,
+    /// What the section lists below its songs: `raw_albums` without the albums already in the
+    /// library (same catalogue id, or same name and artist).
+    pub albums: Vec<Album>,
     pub state: CatalogState,
 }
 
@@ -204,15 +235,41 @@ impl CatalogSection {
     pub fn found(&self) -> usize {
         self.raw.len()
     }
+
+    /// How many albums Apple Music answered with, before those in the library were dropped.
+    pub fn albums_found(&self) -> usize {
+        self.raw_albums.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// An album opened from the search results: its tracks, listed in place of the results.
+#[derive(Debug)]
+pub struct SearchAlbum {
+    pub open: Opened<Album>,
+    /// An Apple Music album (from the Apple Music section), not a library one.
+    pub from_catalog: bool,
+    /// The catalogue id whose tracks are on their way from the album worker ("Loading...");
+    /// None once they came (an empty list then means they could not be loaded).
+    pub loading: Option<String>,
+    /// The query it was opened from: a search for any other query closes it.
+    query: String,
 }
 
 /// One row of the search view's list.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SearchRow<'a> {
     Library(&'a Song),
+    /// The "Albums" section header (never selected).
+    AlbumsHeader,
+    /// A library album.
+    Album(&'a Album),
     /// The "Apple Music" section header (never selected).
     CatalogHeader,
     Catalog(&'a Song),
+    /// The header of the Apple Music section's albums (never selected).
+    CatalogAlbumsHeader,
+    /// An Apple Music album.
+    CatalogAlbum(&'a Album),
 }
 
 impl SearchState {
@@ -227,74 +284,154 @@ impl SearchState {
         self.catalog.state != CatalogState::Off
     }
 
-    /// Rows of the list: library results, then the section header and its songs when shown.
+    /// Rows of the "Albums" section: its header and albums, none when no library album matches.
+    fn albums_rows(&self) -> usize {
+        if self.albums.is_empty() {
+            0
+        } else {
+            1 + self.albums.len()
+        }
+    }
+
+    /// The row where the Apple Music section starts (its header), shown or not.
+    fn catalog_start(&self) -> usize {
+        self.results.len() + self.albums_rows()
+    }
+
+    /// Rows of the list: library results, the "Albums" section, then the Apple Music section
+    /// (its header, its songs, then its albums' header and albums) when shown.
     pub fn row_count(&self) -> usize {
-        self.results.len() + if self.catalog_shown() { 1 + self.catalog.songs.len() } else { 0 }
+        let mut n = self.catalog_start();
+        if self.catalog_shown() {
+            n += 1 + self.catalog.songs.len();
+            if !self.catalog.albums.is_empty() {
+                n += 1 + self.catalog.albums.len();
+            }
+        }
+        n
     }
 
     /// The row of the Apple Music header, when the section is shown.
     pub fn header_row(&self) -> Option<usize> {
-        self.catalog_shown().then_some(self.results.len())
+        self.catalog_shown().then(|| self.catalog_start())
     }
 
     pub fn row(&self, i: usize) -> Option<SearchRow<'_>> {
-        let lib = self.results.len();
-        if i < lib {
-            return Some(SearchRow::Library(&self.results[i]));
+        if let Some(s) = self.results.get(i) {
+            return Some(SearchRow::Library(s));
+        }
+        let mut j = i - self.results.len();
+        if !self.albums.is_empty() {
+            if j == 0 {
+                return Some(SearchRow::AlbumsHeader);
+            }
+            if let Some(a) = self.albums.get(j - 1) {
+                return Some(SearchRow::Album(a));
+            }
+            j -= 1 + self.albums.len();
         }
         if !self.catalog_shown() {
             return None;
         }
-        match i - lib {
-            0 => Some(SearchRow::CatalogHeader),
-            j => self.catalog.songs.get(j - 1).map(SearchRow::Catalog),
+        let c = &self.catalog;
+        if j == 0 {
+            return Some(SearchRow::CatalogHeader);
+        }
+        j -= 1;
+        if let Some(s) = c.songs.get(j) {
+            return Some(SearchRow::Catalog(s));
+        }
+        j -= c.songs.len();
+        if c.albums.is_empty() {
+            return None;
+        }
+        match j {
+            0 => Some(SearchRow::CatalogAlbumsHeader),
+            j => c.albums.get(j - 1).map(SearchRow::CatalogAlbum),
         }
     }
 
-    /// The song on row `i` (None for the header and past the end).
+    /// Whether row `i` is a section header.
+    fn is_header(&self, i: usize) -> bool {
+        matches!(self.row(i), Some(SearchRow::AlbumsHeader | SearchRow::CatalogHeader | SearchRow::CatalogAlbumsHeader))
+    }
+
+    /// The song on row `i` (None for albums, headers and past the end).
     pub fn song_at(&self, i: usize) -> Option<&Song> {
         match self.row(i)? {
             SearchRow::Library(s) | SearchRow::Catalog(s) => Some(s),
-            SearchRow::CatalogHeader => None,
+            _ => None,
         }
     }
 
-    /// The list and index within it of the song on row `i`.
+    /// The album on row `i` (None for songs, headers and past the end), and whether it is an
+    /// Apple Music album.
+    pub fn album_at(&self, i: usize) -> Option<(&Album, bool)> {
+        match self.row(i)? {
+            SearchRow::Album(a) => Some((a, false)),
+            SearchRow::CatalogAlbum(a) => Some((a, true)),
+            _ => None,
+        }
+    }
+
+    /// The list and index within it of the song on row `i` (None for albums and headers).
     fn target(&self, i: usize) -> Option<(ListRef, usize)> {
         let lib = self.results.len();
         if i < lib {
             return Some((ListRef::Search, i));
         }
-        let j = i.checked_sub(lib + 1)?;
+        let j = i.checked_sub(self.catalog_start() + 1)?;
         (self.catalog_shown() && j < self.catalog.songs.len()).then_some((ListRef::Catalog, j))
     }
 
-    /// Moves the selection off the section header: to the row below when `down`, else above;
-    /// the other way when there is nothing that side. Stays put when the header is the only row.
+    /// Moves the selection off a section header: to the nearest row below that is not one when
+    /// `down`, else above; the other way when there is none that side. Stays put when only
+    /// headers are left.
     fn step_off_header(&mut self, down: bool, rows: usize) {
-        let Some(h) = self.header_row() else { return };
-        if self.cursor.selected != h {
+        let at = self.cursor.selected;
+        if !self.is_header(at) {
             return;
         }
         let len = self.row_count();
-        let below = (h + 1 < len).then_some(h + 1);
-        let above = h.checked_sub(1);
+        // Headers never come more than two in a row, so these stop within a few rows.
+        let below = (at + 1..len).find(|&i| !self.is_header(i));
+        let above = (0..at).rev().find(|&i| !self.is_header(i));
         if let Some(to) = if down { below.or(above) } else { above.or(below) } {
             self.cursor.selected = to;
             self.cursor.fit(len, rows);
         }
     }
 
-    /// Rebuilds the section's list from Apple Music's answer: songs already among the library
-    /// results (same catalogue id) are dropped.
+    /// Rebuilds the section's lists from Apple Music's answer: songs already among the library
+    /// results (same catalogue id) are dropped, and so are albums the library holds (as
+    /// `owned` has them, or, should that have failed, among the library album results: same
+    /// catalogue id, or same name and artist).
     fn filter_catalog(&mut self) {
         let c = &mut self.catalog;
         if c.raw.is_empty() {
             c.songs.clear();
-            return;
+        } else {
+            let in_library: std::collections::HashSet<&str> = self.results.iter().filter_map(|s| s.catalog_id.as_deref()).collect();
+            c.songs = c.raw.iter().filter(|s| s.catalog_id.as_deref().is_none_or(|id| !in_library.contains(id))).cloned().collect();
         }
-        let in_library: std::collections::HashSet<&str> = self.results.iter().filter_map(|s| s.catalog_id.as_deref()).collect();
-        c.songs = c.raw.iter().filter(|s| s.catalog_id.as_deref().is_none_or(|id| !in_library.contains(id))).cloned().collect();
+        match c.raw_albums.as_deref() {
+            None | Some([]) => c.albums.clear(),
+            Some(raw) => {
+                let ids: std::collections::HashSet<&str> = self.albums.iter().filter_map(|a| a.catalog_id.as_deref()).collect();
+                let keys: std::collections::HashSet<(String, String)> = self.albums.iter().map(album_key).collect();
+                let owned = &c.owned;
+                c.albums = raw
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, a)| {
+                        !owned.get(i).copied().unwrap_or(false)
+                            && !a.catalog_id.as_deref().is_some_and(|id| ids.contains(id))
+                            && !keys.contains(&album_key(a))
+                    })
+                    .map(|(_, a)| a.clone())
+                    .collect();
+            }
+        }
     }
 }
 
@@ -401,6 +538,8 @@ enum ListRef {
     Search,
     /// The search view's Apple Music section.
     Catalog,
+    /// The album opened from the search view's results.
+    SearchAlbum,
     Songs,
     Album,
     Playlist,
@@ -457,6 +596,9 @@ pub struct App<C, E> {
     lyrics_fetcher: Option<Box<dyn FnMut(String)>>,
     /// Asks for an Apple Music catalogue search (answered with Update::CatalogResults).
     catalog_search: Option<Box<dyn FnMut(String)>>,
+    /// Asks for the tracks of an Apple Music album opened from search, by its catalogue id
+    /// (answered with Update::CatalogAlbumTracks).
+    album_fetcher: Option<Box<dyn FnMut(String)>>,
     /// Opens Apple's sign-in window (answered with Update::SignInFinished).
     sign_in: Option<Box<dyn FnMut()>>,
     /// A sign-in window this app asked for is open.
@@ -470,6 +612,22 @@ pub struct App<C, E> {
     last_warm: Option<Instant>,
     /// Also prefetch the song under the cursor (on in `main`, off in tests).
     prefetch_highlight: bool,
+    /// Autoplay (key `o`, saved): when the queue is about to run out, songs like its last one
+    /// follow it.
+    autoplay: bool,
+    /// Asks for Autoplay songs off this thread (answered with Update::AutoplaySongs).
+    autoplay_source: Option<Box<dyn FnMut(crate::autoplay::Request)>>,
+    /// The seed (catalogue id) Autoplay was last asked about: never asked twice in a row.
+    autoplay_seed: Option<String>,
+    /// The answer for `autoplay_seed` has not come yet.
+    autoplay_pending: bool,
+    /// The queue ended while that answer was on its way: it starts playback when it comes.
+    autoplay_resume: bool,
+    /// Catalogue ids played this session: Autoplay never brings them back.
+    played: std::collections::HashSet<String>,
+    /// The same songs as recordings ([`crate::autoplay::recording_key`]): nor another release of
+    /// them under another catalogue id.
+    played_recordings: std::collections::HashSet<(String, String)>,
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -502,6 +660,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             inbox: None,
             lyrics_fetcher: None,
             catalog_search: None,
+            album_fetcher: None,
             sign_in: None,
             sign_in_open: false,
             sign_in_declined: false,
@@ -509,6 +668,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             auto_warm: false,
             last_warm: None,
             prefetch_highlight: false,
+            autoplay: saved.autoplay,
+            autoplay_source: None,
+            autoplay_seed: None,
+            autoplay_pending: false,
+            autoplay_resume: false,
+            played: std::collections::HashSet::new(),
+            played_recordings: std::collections::HashSet::new(),
         };
         // A stopped engine remembers this and applies it when it next starts.
         app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
@@ -539,8 +705,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// and not the queue, whose upcoming songs are prefetched anyway).
     fn highlighted_id(&self) -> Option<String> {
         let (list, i) = match self.view {
-            // Catalogue songs too: Enter on one starts like a library song.
-            View::Search => self.search.target(self.search.cursor.selected)?,
+            View::Search => match &self.search.album {
+                Some(a) => (ListRef::SearchAlbum, a.open.cursor.selected),
+                // Catalogue songs too: Enter on one starts like a library song. An album row
+                // (or a header) has no song: nothing is prefetched for it.
+                None => self.search.target(self.search.cursor.selected)?,
+            },
             View::Songs => (ListRef::Songs, self.songs.cursor.selected),
             View::Albums => (ListRef::Album, self.albums.open.as_ref()?.cursor.selected),
             View::Playlists => (ListRef::Playlist, self.playlists.open.as_ref()?.cursor.selected),
@@ -605,19 +775,192 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.sign_in_open
     }
 
-    /// Catalogue albums for `query` arrived (SEARCH ALBUMS track fills it in).
+    /// Catalogue albums for `query` arrived (they follow its songs): listed below the Apple Music
+    /// songs, without the albums the library already holds (anywhere in it, not only among the
+    /// album results). An answer for any query but the current one is ignored, and so is the
+    /// same answer again (the worker's cache); the cursor stays where it is (or leaves a header
+    /// when that is where it waited).
     fn set_catalog_albums(&mut self, query: String, albums: Vec<Album>) {
-        let _ = (query, albums);
+        if !self.catalog_answer_is_current(&query) || self.search.catalog.raw_albums.is_some() {
+            return;
+        }
+        let rows = self.rows;
+        let s = &mut self.search;
+        s.catalog.owned = owned_albums(&self.catalog, &albums);
+        s.catalog.raw_albums = Some(albums);
+        s.filter_catalog();
+        s.cursor.fit(s.row_count(), rows);
+        s.step_off_header(true, rows);
+        self.dirty = true;
+        if self.prefetch_highlight {
+            // The cursor may have moved (onto an album: nothing to prefetch there).
+            self.update_prefetch();
+        }
     }
 
-    /// A catalogue album's tracks arrived (SEARCH ALBUMS track fills it in).
+    /// The tracks of the Apple Music album open in the search view arrived: listed in place of
+    /// "Loading...". Empty means they could not be loaded. An answer for any other album (one the
+    /// user went back from), or a second answer, is ignored.
     fn set_catalog_album_tracks(&mut self, album_id: String, songs: Vec<Song>) {
-        let _ = (album_id, songs);
+        let rows = self.open_rows();
+        let Some(a) = self.search.album.as_mut().filter(|a| a.loading.as_deref() == Some(album_id.as_str())) else {
+            return;
+        };
+        a.loading = None;
+        a.open.songs = songs.into_iter().map(Arc::new).collect();
+        a.open.cursor = Cursor::default();
+        a.open.cursor.fit(a.open.songs.len(), rows);
+        self.dirty = true;
+        if self.prefetch_highlight {
+            // The first track is under the cursor now.
+            self.update_prefetch();
+        }
     }
 
-    /// Autoplay's songs arrived (AUTOPLAY track fills it in).
+    /// Where the tracks of an Apple Music album opened from search are asked for: the fetch runs
+    /// elsewhere (off this thread) and answers with
+    /// [`crate::inbox::Update::CatalogAlbumTracks`]. Without it such an album opens with nothing
+    /// to list.
+    pub fn set_album_fetcher(&mut self, fetch: impl FnMut(String) + 'static) {
+        self.album_fetcher = Some(Box::new(fetch));
+    }
+
+    /// Library albums matching the query (the search view's "Albums" section).
+    pub fn search_album_results(&self) -> &[Album] {
+        &self.search.albums
+    }
+
+    /// The Apple Music section's albums (after dropping those the library already holds).
+    pub fn catalog_albums(&self) -> &[Album] {
+        &self.search.catalog.albums
+    }
+
+    /// The album opened from the search results, if one is.
+    pub fn search_album(&self) -> Option<&SearchAlbum> {
+        self.search.album.as_ref()
+    }
+
+    /// Where Autoplay's requests go: the songs are found elsewhere (off this thread) and come back
+    /// as [`crate::inbox::Update::AutoplaySongs`]. Without it the queue simply ends.
+    pub fn set_autoplay_source(&mut self, ask: impl FnMut(crate::autoplay::Request) + 'static) {
+        self.autoplay_source = Some(Box::new(ask));
+        self.maybe_autoplay();
+    }
+
+    /// Whether Autoplay is on (key `o`).
+    pub fn autoplay_on(&self) -> bool {
+        self.autoplay
+    }
+
+    /// Asks for Autoplay songs once the queue is about to run out: its last song has started
+    /// (loading, playing or paused), repeat is off, Autoplay is on and a source is hooked up. Asked
+    /// at most once per seed (the last song) for one queue, so a song's reports never ask again;
+    /// a queue the user replaces starts afresh ([`App::restart_autoplay`]). Cheap when there is
+    /// nothing to ask, so every entry point can call it. Not while a long list is still being
+    /// queued (the queue is not complete) or while no song can play.
+    fn maybe_autoplay(&mut self) {
+        if !self.autoplay || self.autoplay_source.is_none() || self.pending_fill.is_some() || self.player.halted {
+            return;
+        }
+        if self.player.state == PlayState::Stopped || self.queue.repeat() != Repeat::Off {
+            return;
+        }
+        if self.queue.pos().is_none_or(|p| p + 1 != self.queue.len()) {
+            return;
+        }
+        let Some(seed) = self.current_id().map(str::to_owned) else { return };
+        if self.autoplay_seed.as_deref() == Some(seed.as_str()) {
+            return;
+        }
+        let mut exclude = self.played.clone();
+        exclude.extend(self.queue.entries().iter().filter_map(|e| e.song.catalog_id.clone()));
+        let mut exclude_recordings = self.played_recordings.clone();
+        exclude_recordings.extend(self.queue.entries().iter().filter_map(|e| crate::autoplay::recording_key(&e.song.name, &e.song.artist)));
+        if let Some(ask) = self.autoplay_source.as_mut() {
+            ask(crate::autoplay::Request { seed: seed.clone(), exclude, exclude_recordings });
+        }
+        self.autoplay_seed = Some(seed);
+        self.autoplay_pending = true;
+    }
+
+    /// Autoplay's songs for `seed` arrived. Only the answer to the latest request counts, once,
+    /// and only while the queue still ends with its seed (with repeat off and Autoplay on): the
+    /// user may have played something else meanwhile. Songs already in the queue or played this
+    /// session are dropped, by catalogue id or as recordings (another release of one under
+    /// another id); the rest follow the queue as Autoplay songs, prefetched like any queued song.
+    /// When the queue ran out before the answer came, the first one plays (unless no song can
+    /// play now: then they wait in the queue for the user). An empty answer (or a failure) leaves
+    /// the queue to end.
     fn set_autoplay_songs(&mut self, seed: String, songs: Vec<Song>) {
-        let _ = (seed, songs);
+        if !self.autoplay_pending || self.autoplay_seed.as_deref() != Some(seed.as_str()) {
+            // Stale (for an earlier seed) or the same answer again.
+            return;
+        }
+        self.autoplay_pending = false;
+        let resume = std::mem::take(&mut self.autoplay_resume);
+        // A long list still being queued is completed first, so its songs come before these.
+        self.run_deferred();
+        let ends_with_seed = self.queue.entries().last().and_then(|e| e.song.catalog_id.as_deref()) == Some(seed.as_str());
+        if !self.autoplay || self.queue.repeat() != Repeat::Off || !ends_with_seed || self.queue.pos().is_none() {
+            return;
+        }
+        let mut known: std::collections::HashSet<&str> = self.queue.entries().iter().filter_map(|e| e.song.catalog_id.as_deref()).collect();
+        known.extend(self.played.iter().map(String::as_str));
+        let mut recordings: std::collections::HashSet<(String, String)> =
+            self.queue.entries().iter().filter_map(|e| crate::autoplay::recording_key(&e.song.name, &e.song.artist)).collect();
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut fresh: Vec<Arc<Song>> = Vec::with_capacity(songs.len());
+        for s in songs {
+            let Some(id) = s.catalog_id.as_deref() else { continue };
+            if known.contains(id) || !taken.insert(id.to_string()) {
+                continue;
+            }
+            if let Some(key) = crate::autoplay::recording_key(&s.name, &s.artist) {
+                if self.played_recordings.contains(&key) || !recordings.insert(key) {
+                    continue;
+                }
+            }
+            fresh.push(Arc::new(s));
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        self.queue.add_autoplay(fresh);
+        self.queue_cursor.fit(self.queue.len(), self.rows);
+        self.dirty = true;
+        // Never while halted (a fatal error since): nothing goes to the engine by itself then.
+        if resume && !self.player.halted && self.player.state == PlayState::Stopped && self.queue.advance(false) {
+            self.start_current(None, true);
+        }
+        self.update_prefetch();
+    }
+
+    /// The user replaced the queue (Enter on a song, `P` or `S`, a remote Play): Autoplay starts
+    /// afresh for it, so its last song is asked about even when an earlier queue ended on the
+    /// same song, and an answer still on its way for the old queue is no longer wanted.
+    fn restart_autoplay(&mut self) {
+        self.autoplay_seed = None;
+        self.autoplay_pending = false;
+        self.autoplay_resume = false;
+    }
+
+    /// Key `o`: Autoplay on or off. Off drops the Autoplay songs still to come and forgets a
+    /// request in flight; on asks at once when the queue is already on its last song.
+    fn toggle_autoplay(&mut self) {
+        self.autoplay = !self.autoplay;
+        self.autoplay_seed = None;
+        self.autoplay_pending = false;
+        self.autoplay_resume = false;
+        if self.autoplay {
+            self.status = Some("Autoplay on: when the queue ends, similar songs play".into());
+        } else {
+            if self.queue.remove_upcoming_autoplay() > 0 {
+                self.queue_cursor.fit(self.queue.len(), self.rows);
+                self.update_prefetch();
+            }
+            self.status = Some("Autoplay off: playback stops when the queue ends".into());
+        }
+        self.dirty = true;
     }
 
     /// Apple's sign-in window closed: signed in, the song that stopped for it plays on.
@@ -754,6 +1097,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             self.lyrics_requested = wanted;
         }
+        self.maybe_autoplay();
     }
 
     /// What is playing, for remote control and the Windows media overlay.
@@ -828,6 +1172,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.prefetch_highlight {
             self.update_prefetch();
         }
+        self.maybe_autoplay();
     }
 
     /// Answers a remote-control request (prestissimo-mcp over the control pipe, see [`crate::control`]).
@@ -897,6 +1242,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Req::NowPlaying | Req::Queue { .. } => Ok(()),
         };
+        self.maybe_autoplay();
         match done {
             Err(message) => Resp::Error { message },
             Ok(()) => match self.status.as_deref() {
@@ -932,7 +1278,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return Err(if before == 0 { "no playable songs".to_string() } else { format!("no playable song from start {start} on") });
         };
         let (id, duration_ms) = (first.catalog_id.clone().unwrap_or_default(), first.duration_ms);
+        self.played_recordings.extend(crate::autoplay::recording_key(&first.name, &first.artist));
         self.pending_fill = None;
+        self.restart_autoplay();
         // Start the audio before building the queue, as Enter does.
         self.begin_play(id, duration_ms, None, true);
         // `control_song` keeps exactly the songs `playable` counts, so `before` indexes the queue.
@@ -1072,7 +1420,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         std::mem::take(&mut self.dirty)
     }
     pub fn saved(&self) -> Saved {
-        Saved { volume: self.volume as f64 / 100.0, view: self.view }
+        Saved { volume: self.volume as f64 / 100.0, view: self.view, autoplay: self.autoplay }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -1138,14 +1486,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.rows = rows.max(1);
         let rows = self.rows;
         self.search.cursor.fit(self.search.row_count(), rows);
+        // An opened album shows its action line too.
+        let album_rows = self.open_rows();
+        if let Some(a) = &mut self.search.album {
+            a.open.cursor.fit(a.open.songs.len(), album_rows);
+        }
         self.songs.cursor.fit(self.songs.total, rows);
+        let open_rows = self.open_rows();
         self.albums.cursor.fit(self.albums.items.len(), rows);
         if let Some(o) = &mut self.albums.open {
-            o.cursor.fit(o.songs.len(), rows);
+            o.cursor.fit(o.songs.len(), open_rows);
         }
         self.playlists.cursor.fit(self.playlists.items.len(), rows);
         if let Some(o) = &mut self.playlists.open {
-            o.cursor.fit(o.songs.len(), rows);
+            o.cursor.fit(o.songs.len(), open_rows);
         }
         self.queue_cursor.fit(self.queue.len(), rows);
         self.ensure_window();
@@ -1178,6 +1532,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.queue_cursor.fit(self.queue.len(), self.rows);
         self.update_prefetch();
         self.dirty = true;
+        // The queue is complete now: its last song may be the one playing.
+        self.maybe_autoplay();
     }
 
     // ---- input ----
@@ -1190,6 +1546,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.prefetch_highlight {
             self.update_prefetch();
         }
+        // After the key too: one that started the queue's last song (or turned repeat off, or
+        // Autoplay on) asks for Autoplay songs now, while that song plays.
+        self.maybe_autoplay();
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) {
@@ -1252,6 +1611,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Char('a') => self.enqueue(false),
             KeyCode::Char('A') => self.enqueue(true),
             KeyCode::Char('s') => self.toggle_shuffle(),
+            KeyCode::Char('P') => self.play_opened(false),
+            KeyCode::Char('S') => self.play_opened(true),
+            KeyCode::Char('o') => self.toggle_autoplay(),
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char(c @ '1'..='5') => self.switch_view(View::ALL[(c as u8 - b'1') as usize]),
             KeyCode::Char('j') | KeyCode::Down => self.nav(Nav::Down),
@@ -1338,15 +1700,27 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.view = View::Search;
         self.search.focused = true;
         self.search.caret = self.search.query.len();
+        // Back to the query means back to its results: an album opened from them closes.
+        self.search.album = None;
         self.dirty = true;
     }
 
     fn run_search(&mut self) {
+        let rows = self.rows;
         let s = &mut self.search;
         s.dirty = false;
-        s.cursor = Cursor::default();
+        // A new query closes an album opened from the old one's results. The same query searched
+        // again (the library reloaded after a sync) keeps it open, and keeps the results' cursor
+        // under it where it was, for Esc.
+        if s.album.as_ref().is_some_and(|a| a.query != s.query) {
+            s.album = None;
+        }
+        if s.album.is_none() {
+            s.cursor = Cursor::default();
+        }
         if s.query.trim().is_empty() {
             s.results.clear();
+            s.albums.clear();
         } else {
             match self.catalog.search_local(&s.query, SEARCH_LIMIT) {
                 Ok(results) => s.results = results,
@@ -1355,8 +1729,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.status = Some(format!("Search failed: {e:#}"));
                 }
             }
+            match self.catalog.search_albums(&s.query, ALBUM_RESULTS) {
+                Ok(albums) => s.albums = albums,
+                Err(e) => {
+                    s.albums.clear();
+                    self.status.get_or_insert_with(|| format!("Album search failed: {e:#}"));
+                }
+            }
         }
         self.refresh_catalog_section();
+        // With no library songs the first row is a section header: the cursor starts below it.
+        let s = &mut self.search;
+        s.cursor.fit(s.row_count(), rows);
+        s.step_off_header(true, rows);
         self.dirty = true;
     }
 
@@ -1382,6 +1767,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             s.catalog.state = CatalogState::Pending;
             ask(s.query.clone());
         } else {
+            // The library may have changed (a sync): which of Apple Music's albums it holds too.
+            if let Some(raw) = s.catalog.raw_albums.as_deref() {
+                s.catalog.owned = owned_albums(&self.catalog, raw);
+            }
             s.filter_catalog();
         }
         s.cursor.fit(s.row_count(), rows);
@@ -1481,6 +1870,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     fn back(&mut self) {
         let closed = match self.view {
+            // Back to the results, the cursor where it was (off a header, should the rows have
+            // changed meanwhile).
+            View::Search => {
+                let rows = self.rows;
+                let s = &mut self.search;
+                let closed = s.album.take().is_some();
+                if closed {
+                    s.cursor.fit(s.row_count(), rows);
+                    s.step_off_header(true, rows);
+                }
+                closed
+            }
             View::Albums => self.albums.open.take().is_some(),
             View::Playlists => self.playlists.open.take().is_some(),
             _ => false,
@@ -1490,24 +1891,30 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     fn nav(&mut self, nav: Nav) {
         let rows = self.rows;
+        let open_rows = self.open_rows();
         match self.view {
             View::Search => {
-                // One list across both sections; the Apple Music header is stepped over in the
-                // direction of travel.
                 let s = &mut self.search;
-                s.cursor.step(nav, s.row_count(), rows);
-                s.step_off_header(matches!(nav, Nav::Down | Nav::PageDown | Nav::Top), rows);
+                if let Some(a) = &mut s.album {
+                    // An opened album's tracks.
+                    a.open.cursor.step(nav, a.open.songs.len(), open_rows);
+                } else {
+                    // One list across every section; section headers are stepped over in the
+                    // direction of travel.
+                    s.cursor.step(nav, s.row_count(), rows);
+                    s.step_off_header(matches!(nav, Nav::Down | Nav::PageDown | Nav::Top), rows);
+                }
             }
             View::Songs => {
                 self.songs.cursor.step(nav, self.songs.total, rows);
                 self.ensure_window();
             }
             View::Albums => match &mut self.albums.open {
-                Some(o) => o.cursor.step(nav, o.songs.len(), rows),
+                Some(o) => o.cursor.step(nav, o.songs.len(), open_rows),
                 None => self.albums.cursor.step(nav, self.albums.items.len(), rows),
             },
             View::Playlists => match &mut self.playlists.open {
-                Some(o) => o.cursor.step(nav, o.songs.len(), rows),
+                Some(o) => o.cursor.step(nav, o.songs.len(), open_rows),
                 None => self.playlists.cursor.step(nav, self.playlists.items.len(), rows),
             },
             View::Queue => self.queue_cursor.step(nav, self.queue.len(), rows),
@@ -1515,14 +1922,73 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// Song rows an opened album or playlist shows: its action line takes one (see
+    /// [`ACTION_ROWS`]). For any opened list's cursor (the search view's opened album too).
+    pub(crate) fn open_rows(&self) -> usize {
+        self.rows.saturating_sub(ACTION_ROWS).max(1)
+    }
+
+    /// The opened album or playlist this view shows, which `P` and `S` play. (An album opened
+    /// from the search view belongs here too, once it has tracks to list: while an Apple Music
+    /// album's are loading, or when they could not be loaded, the screen shows a word on that
+    /// instead of its action line, so `P` and `S` are not offered.)
+    fn opened_list(&self) -> Option<ListRef> {
+        match self.view {
+            View::Search if self.search.album.as_ref().is_some_and(|a| !a.open.songs.is_empty()) => Some(ListRef::SearchAlbum),
+            View::Albums if self.albums.open.is_some() => Some(ListRef::Album),
+            View::Playlists if self.playlists.open.is_some() => Some(ListRef::Playlist),
+            _ => None,
+        }
+    }
+
+    /// Whether this view shows an opened album or playlist (its action line, and the help bar's
+    /// `P` and `S`).
+    pub fn list_open(&self) -> bool {
+        self.opened_list().is_some()
+    }
+
+    /// `P` (`shuffled` false) and `S` (true) on the opened album or playlist: all of it plays.
+    fn play_opened(&mut self, shuffled: bool) {
+        let Some(list) = self.opened_list() else { return };
+        let songs = self.playable_from(list, 0);
+        self.play_all(songs, shuffled);
+    }
+
+    /// Plays a whole list (its playable songs, in list order). Not `shuffled`: shuffle goes off
+    /// and the first song plays, the rest in order. `shuffled`: shuffle goes on and a random song
+    /// plays first, everything else shuffled behind it. Either way the queue keeps the list's
+    /// order underneath, so `s` (shuffle off) later restores it, still on the playing song.
+    pub(crate) fn play_all(&mut self, songs: Vec<Arc<Song>>, shuffled: bool) {
+        if songs.is_empty() {
+            self.status = Some("Nothing here is available to play".into());
+            self.dirty = true;
+            return;
+        }
+        let start = if shuffled { self.rng.below(songs.len()) } else { 0 };
+        let (id, duration_ms) = (songs[start].catalog_id.clone().unwrap_or_default(), songs[start].duration_ms);
+        self.played_recordings.extend(crate::autoplay::recording_key(&songs[start].name, &songs[start].artist));
+        self.pending_fill = None;
+        self.restart_autoplay();
+        // Start the audio before building the queue, as Enter does.
+        self.begin_play(id, duration_ms, None, true);
+        // Built in list order (shuffle off, the old queue gone first so nothing is reordered for
+        // nothing), then shuffled around the chosen song exactly as the shuffle key does.
+        self.queue.replace(Vec::<Arc<Song>>::new(), &mut self.rng);
+        self.queue.set_shuffle(false, &mut self.rng);
+        self.queue.replace(songs, &mut self.rng);
+        if shuffled {
+            self.queue.jump(start);
+            self.queue.set_shuffle(true, &mut self.rng);
+        }
+        self.queue_cursor.selected = self.queue.pos().unwrap_or(0);
+        self.queue_cursor.fit(self.queue.len(), self.rows);
+        self.update_prefetch();
+        self.dirty = true;
+    }
+
     fn activate(&mut self) {
         match self.view {
-            View::Search => {
-                // Nothing on the Apple Music header (or an empty list).
-                if let Some((list, i)) = self.search.target(self.search.cursor.selected) {
-                    self.play_list(list, i);
-                }
-            }
+            View::Search => self.activate_search(),
             View::Songs => self.play_list(ListRef::Songs, self.songs.cursor.selected),
             View::Albums => match &self.albums.open {
                 Some(o) => self.play_list(ListRef::Album, o.cursor.selected),
@@ -1559,10 +2025,61 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// Enter in the search view: on a song it plays (the queue becomes the rest of its section);
+    /// on an album it opens it in place; in an opened album the track plays and the rest of the
+    /// album follows. Nothing on a header (or an empty list).
+    fn activate_search(&mut self) {
+        if let Some(a) = &self.search.album {
+            let i = a.open.cursor.selected;
+            self.play_list(ListRef::SearchAlbum, i);
+            return;
+        }
+        let i = self.search.cursor.selected;
+        if let Some((list, j)) = self.search.target(i) {
+            self.play_list(list, j);
+        } else if let Some((album, from_catalog)) = self.search.album_at(i) {
+            let album = album.clone();
+            self.open_search_album(album, from_catalog);
+        }
+    }
+
+    /// Opens an album from the search results in their place. A library album lists its songs at
+    /// once; an Apple Music album asks the album worker for its tracks (a channel send, never a
+    /// wait) and shows "Loading..." until they come.
+    fn open_search_album(&mut self, album: Album, from_catalog: bool) {
+        let (songs, loading) = if from_catalog {
+            match (album.catalog_id.clone(), self.album_fetcher.as_mut()) {
+                (Some(id), Some(fetch)) => {
+                    fetch(id.clone());
+                    (Vec::new(), Some(id))
+                }
+                // Nothing to ask (no album worker, or no id): it opens with nothing to list.
+                _ => (Vec::new(), None),
+            }
+        } else {
+            match self.catalog.album_songs(&album) {
+                Ok(songs) => (songs, None),
+                Err(e) => {
+                    self.status = Some(format!("Loading the album failed: {e:#}"));
+                    self.dirty = true;
+                    return;
+                }
+            }
+        };
+        let mut open = Opened::new(album, songs);
+        open.cursor.fit(open.songs.len(), self.open_rows());
+        let query = self.search.query.clone();
+        self.search.album = Some(SearchAlbum { open, from_catalog, loading, query });
+        // Like opening a folder: the next keys (j, k, Enter, Esc) act on its tracks, not the query.
+        self.search.focused = false;
+        self.dirty = true;
+    }
+
     fn list_song(&self, list: ListRef, i: usize) -> Option<&Song> {
         match list {
             ListRef::Search => self.search.results.get(i),
             ListRef::Catalog => self.search.catalog.songs.get(i),
+            ListRef::SearchAlbum => self.search.album.as_ref()?.open.song(i),
             ListRef::Songs => self.songs.row(i),
             ListRef::Album => self.albums.open.as_ref()?.song(i),
             ListRef::Playlist => self.playlists.open.as_ref()?.song(i),
@@ -1578,6 +2095,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ListRef::Search => copied_from(&self.search.results, i),
             // Its own section only: Enter on an Apple Music song queues the Apple Music songs.
             ListRef::Catalog => copied_from(&self.search.catalog.songs, i),
+            ListRef::SearchAlbum => shared_from(self.search.album.as_ref().map(|a| &a.open), i),
             ListRef::Album => shared_from(self.albums.open.as_ref(), i),
             ListRef::Playlist => shared_from(self.playlists.open.as_ref(), i),
             ListRef::Songs => {
@@ -1600,7 +2118,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         };
         let duration_ms = song.duration_ms;
+        let recording = crate::autoplay::recording_key(&song.name, &song.artist);
+        self.played_recordings.extend(recording);
         self.pending_fill = None;
+        self.restart_autoplay();
         // Start the audio before building the queue: the engine works while we gather the rest.
         self.begin_play(id.clone(), duration_ms, None, true);
         let mut songs = self.playable_from(list, i);
@@ -1646,6 +2167,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         p.halted = false;
         // The user's play may open the sign-in window again after they closed one.
         self.sign_in_declined = false;
+        // Something plays: an Autoplay answer still on its way no longer starts playback, and
+        // never brings this song back.
+        self.autoplay_resume = false;
+        if !self.played.contains(&catalog_id) {
+            self.played.insert(catalog_id.clone());
+        }
         if self.send(Command::Play { catalog_id, position: from }) {
             self.player.engine_alive = true;
             let generation = self.engine.generation();
@@ -1666,6 +2193,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn start_current(&mut self, from: Option<f64>, fresh: bool) {
         let Some(song) = self.queue.current() else { return };
         let (Some(id), ms) = (song.catalog_id.clone(), song.duration_ms) else { return };
+        let recording = crate::autoplay::recording_key(&song.name, &song.artist);
+        self.played_recordings.extend(recording);
         self.begin_play(id, ms, from, fresh);
     }
 
@@ -1826,7 +2355,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let shared = |s: Option<&Arc<Song>>| s.map(|s| if playable(s) { vec![s.clone()] } else { Vec::new() });
         let all = |songs: Vec<Song>| -> Vec<Arc<Song>> { songs.into_iter().filter(playable).map(Arc::new).collect() };
         match self.view {
-            View::Search => one(self.search.song_at(self.search.cursor.selected)),
+            View::Search => match &self.search.album {
+                Some(a) => shared(a.open.songs.get(a.open.cursor.selected)),
+                None => {
+                    let i = self.search.cursor.selected;
+                    match self.search.album_at(i) {
+                        // A library album: all of it, as on the Albums view.
+                        Some((album, false)) => self.catalog.album_songs(album).map(all).map_err(|e| self.status = Some(format!("{e:#}"))).ok(),
+                        // An Apple Music album's tracks are known only once it is open.
+                        Some((_, true)) => {
+                            self.status = Some("Open the album (Enter) to add its songs".into());
+                            self.dirty = true;
+                            None
+                        }
+                        None => one(self.search.song_at(i)),
+                    }
+                }
+            },
             View::Songs => one(self.songs.row(self.songs.cursor.selected)),
             View::Albums => match &self.albums.open {
                 Some(o) => shared(o.songs.get(o.cursor.selected)),
@@ -1881,6 +2426,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// `s`: shuffle for the queue (what plays next), on or off. Playing a whole list shuffled is `S`.
     fn toggle_shuffle(&mut self) {
         let on = !self.queue.shuffle();
         self.queue.set_shuffle(on, &mut self.rng);
@@ -1889,6 +2435,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         self.queue_cursor.fit(self.queue.len(), self.rows);
         self.update_prefetch();
+        self.status = Some(if on { "Shuffle on: the queue plays in random order" } else { "Shuffle off" }.into());
         self.dirty = true;
     }
 
@@ -2016,6 +2563,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     p.shown = 0.0;
                     p.at = None;
                     p.report_due = None;
+                    // Autoplay's answer for this song is late: it plays on when it comes (unless
+                    // the user plays something first).
+                    self.autoplay_resume = self.autoplay_pending && self.autoplay_seed.as_deref() == Some(catalog_id.as_str());
                 }
             }
             Event::NoOutputDevice => self.player.no_output = true,
@@ -2042,6 +2592,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 });
                 self.status_sticky = true;
                 self.last_prefetch = None;
+                // An Autoplay answer still on its way no longer starts playback by itself.
+                self.autoplay_resume = false;
                 let p = &mut self.player;
                 p.halted = true;
                 if matches!(p.state, PlayState::Loading | PlayState::Playing) {
@@ -2105,6 +2657,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
         }
         self.dirty = true;
+        // The song that ended may have handed over to the queue's last one.
+        self.maybe_autoplay();
     }
 
     /// The 4 Hz tick while playing: moves the progress bar between engine reports, and notices
@@ -2242,7 +2796,7 @@ mod tests {
         let mut a = App::new(
             FakeCatalog::empty(),
             RecordingEngine::default(),
-            Saved { volume: 0.3, view: View::Search },
+            Saved { volume: 0.3, view: View::Search, ..Saved::default() },
         );
         assert_eq!(a.view(), View::Search);
         assert!(!a.search_focused(), "starts on the lists: digits switch views, / starts a search");
@@ -2784,7 +3338,7 @@ mod tests {
     fn enter_on_a_50k_playlist_shares_its_songs_with_the_queue() {
         let songs: Vec<Song> = (0..50_000).map(|i| song(i, i % 23 != 22)).collect();
         let catalog = FakeCatalog::new(songs).with_playlist(Playlist { name: "All".into(), ..Playlist::default() }, (0..50_000).collect());
-        let mut a = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view: View::Playlists }).with_seed(3);
+        let mut a = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view: View::Playlists, ..Saved::default() }).with_seed(3);
         a.set_rows(50);
         key(&mut a, KeyCode::Enter);
         let open = a.playlists.open.as_ref().unwrap();
@@ -3990,6 +4544,646 @@ mod tests {
             assert_eq!(*asked.borrow(), ["so", "son", "song", "song 1"]);
             assert!(took < Duration::from_millis(20), "1,000 answers took {took:?}");
             assert!(nav < Duration::from_millis(100), "2,000 jumps took {nav:?}");
+        }
+    }
+
+    // ---- albums in the search view ----
+
+    mod search_albums {
+        use super::*;
+        use crate::inbox::{inbox, Notifier, Update};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type Asked = Rc<RefCell<Vec<String>>>;
+
+        fn track(id: &str, name: &str, artist: &str, album: &str, n: u32) -> Song {
+            Song {
+                catalog_id: Some(id.into()),
+                library_id: Some(format!("i.{id}")),
+                name: name.into(),
+                artist: artist.into(),
+                album: album.into(),
+                album_artist: Some(artist.into()),
+                duration_ms: 200_000,
+                track_number: Some(n),
+                year: Some(1979),
+                ..Song::default()
+            }
+        }
+
+        /// Two Pink Floyd albums, a song on a compilation (its album artist is Various Artists)
+        /// and a song elsewhere.
+        fn library() -> Vec<Song> {
+            let mut compilation = track("v1", "Wish You Were Here", "Pink Floyd", "Now Hear This", 1);
+            compilation.album_artist = Some("Various Artists".into());
+            vec![
+                track("r1", "Speak to Me", "Pink Floyd", "The Dark Side of the Moon", 1),
+                track("r2", "Breathe", "Pink Floyd", "The Dark Side of the Moon", 2),
+                track("r3", "Time", "Pink Floyd", "The Dark Side of the Moon", 3),
+                track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1),
+                track("w2", "Another Brick in the Wall", "Pink Floyd", "The Wall", 2),
+                track("m1", "Moonlight", "Someone", "Nights", 1),
+                compilation,
+            ]
+        }
+
+        /// The app over that library with the catalogue search and the album worker hooked up:
+        /// what each was asked, and a notifier into its (real) inbox.
+        fn hooked() -> (TestApp, Asked, Asked, Notifier) {
+            let mut a = app_with(library());
+            let (searches, albums): (Asked, Asked) = (Rc::default(), Rc::default());
+            let log = searches.clone();
+            a.set_catalog_search(move |q| log.borrow_mut().push(q));
+            let log = albums.clone();
+            a.set_album_fetcher(move |id| log.borrow_mut().push(id));
+            let (notifier, inbox) = inbox();
+            a.set_inbox(inbox);
+            (a, searches, albums, notifier)
+        }
+
+        fn apple_song(i: usize) -> Song {
+            Song {
+                catalog_id: Some(format!("a{i}")),
+                name: format!("Apple Song {i}"),
+                artist: "Pink Floyd".into(),
+                album: "Animals".into(),
+                duration_ms: 180_000,
+                ..Song::default()
+            }
+        }
+
+        fn apple_album(id: &str, name: &str, artist: &str) -> Album {
+            Album {
+                catalog_id: Some(id.into()),
+                name: name.into(),
+                artist: artist.into(),
+                year: Some(1977),
+                track_count: Some(5),
+                ..Album::default()
+            }
+        }
+
+        /// Apple Music's albums for "pink": "THE WALL" is the library's "The Wall" (same name and
+        /// artist, folded), the other two are not in the library.
+        fn apple_albums() -> Vec<Album> {
+            vec![
+                apple_album("am1", "Animals", "Pink Floyd"),
+                apple_album("am2", "THE WALL", "pink floyd"),
+                apple_album("am3", "Meddle", "Pink Floyd"),
+            ]
+        }
+
+        /// Apple Music's answer for `query` as the worker sends it: the songs, then the albums.
+        fn answer(a: &mut TestApp, n: &Notifier, query: &str, songs: Vec<Song>, albums: Vec<Album>) {
+            n.send(Update::CatalogResults { query: query.into(), songs });
+            if !albums.is_empty() {
+                n.send(Update::CatalogAlbums { query: query.into(), albums });
+            }
+            a.poll_inbox();
+        }
+
+        fn album_tracks(a: &mut TestApp, n: &Notifier, album_id: &str, songs: Vec<Song>) {
+            n.send(Update::CatalogAlbumTracks { album_id: album_id.into(), songs });
+            a.poll_inbox();
+        }
+
+        /// What row `i` of the search list is, in short.
+        fn what(a: &TestApp, i: usize) -> String {
+            match a.search.row(i) {
+                Some(SearchRow::Library(s) | SearchRow::Catalog(s)) => format!("song {}", s.catalog_id.clone().unwrap_or_default()),
+                Some(SearchRow::Album(al) | SearchRow::CatalogAlbum(al)) => format!("album {}", al.name),
+                Some(SearchRow::AlbumsHeader) => "[Albums]".into(),
+                Some(SearchRow::CatalogHeader) => "[Apple Music]".into(),
+                Some(SearchRow::CatalogAlbumsHeader) => "[Albums on Apple Music]".into(),
+                None => "none".into(),
+            }
+        }
+
+        fn rows(a: &TestApp) -> Vec<String> {
+            (0..a.search.row_count()).map(|i| what(a, i)).collect()
+        }
+
+        fn selected(a: &TestApp) -> String {
+            what(a, a.search.cursor.selected)
+        }
+
+        fn names(albums: &[Album]) -> Vec<&str> {
+            albums.iter().map(|al| al.name.as_str()).collect()
+        }
+
+        fn queue_ids(a: &TestApp) -> Vec<String> {
+            a.queue().entries().iter().map(|e| e.song.catalog_id.clone().unwrap_or_default()).collect()
+        }
+
+        fn opened_ids(a: &TestApp) -> Vec<String> {
+            a.search_album().map_or(Vec::new(), |al| al.open.songs.iter().map(|s| s.catalog_id.clone().unwrap_or_default()).collect())
+        }
+
+        /// The search list for "pink" once Apple Music answered (`hooked`, then `answer`).
+        const PINK: [&str; 15] = [
+            "song w2",
+            "song r2",
+            "song w1",
+            "song r1",
+            "song r3",
+            "song v1",
+            "[Albums]",
+            "album The Wall",
+            "album The Dark Side of the Moon",
+            "[Apple Music]",
+            "song a0",
+            "song a1",
+            "[Albums on Apple Music]",
+            "album Animals",
+            "album Meddle",
+        ];
+
+        fn pink(a: &mut TestApp, n: &Notifier) {
+            typed(a, "pink");
+            // Its last song is among the library results already: not listed twice.
+            answer(a, n, "pink", vec![apple_song(0), apple_song(1), track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1)], apple_albums());
+            assert_eq!(rows(a), PINK);
+        }
+
+        #[test]
+        fn library_and_apple_music_albums_get_sections_and_the_cursor_moves_through_them_all() {
+            let (mut a, _searches, _albums, n) = hooked();
+            typed(&mut a, "pink");
+            // Library songs, then the library albums (name matches above artist-only ones, then
+            // shorter names: here both by artist), then the Apple Music section, waiting.
+            assert_eq!(rows(&a), PINK[..10]);
+            assert_eq!(names(a.search_album_results()), ["The Wall", "The Dark Side of the Moon"]);
+            let wall = &a.search_album_results()[0];
+            assert_eq!((wall.artist.as_str(), wall.year, wall.track_count), ("Pink Floyd", Some(1979), Some(2)));
+            answer(&mut a, &n, "pink", vec![apple_song(0), apple_song(1), track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1)], apple_albums());
+            assert_eq!(rows(&a), PINK);
+            assert_eq!(names(a.catalog_albums()), ["Animals", "Meddle"], "THE WALL by pink floyd is the library's");
+            assert_eq!((a.search.catalog.found(), a.search.catalog.albums_found()), (3, 3));
+            assert_eq!(a.search.header_row(), Some(9));
+
+            // One list: every header is stepped over, down and up.
+            key(&mut a, KeyCode::Esc);
+            for _ in 0..5 {
+                ch(&mut a, 'j');
+            }
+            assert_eq!(selected(&a), "song v1");
+            ch(&mut a, 'j');
+            assert_eq!(selected(&a), "album The Wall", "over the Albums header");
+            ch(&mut a, 'j');
+            ch(&mut a, 'j');
+            assert_eq!(selected(&a), "song a0", "over the Apple Music header");
+            ch(&mut a, 'j');
+            ch(&mut a, 'j');
+            assert_eq!(selected(&a), "album Animals", "over the Apple Music albums header");
+            ch(&mut a, 'G');
+            assert_eq!(selected(&a), "album Meddle");
+            ch(&mut a, 'k');
+            ch(&mut a, 'k');
+            assert_eq!(selected(&a), "song a1", "and back over it");
+            ch(&mut a, 'k');
+            ch(&mut a, 'k');
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+            ch(&mut a, 'k');
+            ch(&mut a, 'k');
+            assert_eq!(selected(&a), "song v1");
+            ch(&mut a, 'g');
+            assert_eq!(a.search.cursor.selected, 0);
+            key(&mut a, KeyCode::PageDown);
+            assert_eq!(selected(&a), "song a0", "a page of 10 rows");
+            key(&mut a, KeyCode::PageDown);
+            assert_eq!(selected(&a), "album Meddle");
+
+            // The same albums again (the worker's cache), or albums for a query typed past, change
+            // nothing.
+            a.take_dirty();
+            n.send(Update::CatalogAlbums { query: "pink".into(), albums: vec![apple_album("am9", "Wish", "Pink Floyd")] });
+            a.poll_inbox();
+            assert_eq!(names(a.catalog_albums()), ["Animals", "Meddle"]);
+            assert!(!a.take_dirty());
+            ch(&mut a, '/');
+            typed(&mut a, " f");
+            n.send(Update::CatalogAlbums { query: "pink".into(), albums: apple_albums() });
+            a.poll_inbox();
+            assert!(a.catalog_albums().is_empty(), "\"pink\" is not the query any more");
+            assert_eq!(a.catalog_state(), &CatalogState::Pending);
+        }
+
+        #[test]
+        fn apple_music_albums_already_in_the_library_are_dropped_by_catalogue_id_or_name_and_artist() {
+            let (mut a, _searches, _albums, n) = hooked();
+            typed(&mut a, "pink");
+            // A library album that knows its catalogue id (the real library does).
+            a.search.albums[1].catalog_id = Some("am-dsotm".into());
+            let mut remaster = apple_album("am-dsotm", "The Dark Side of the Moon (50th Anniversary)", "Pink Floyd");
+            remaster.year = Some(2023);
+            answer(&mut a, &n, "pink", vec![apple_song(0)], vec![remaster, apple_album("am2", "The  Wall!", "PINK FLOYD"), apple_album("am1", "Animals", "Pink Floyd")]);
+            assert_eq!(names(a.catalog_albums()), ["Animals"]);
+            // Every album Apple Music found is in the library: no albums header in its section.
+            let (mut b, _searches, _albums, n) = hooked();
+            typed(&mut b, "pink");
+            answer(&mut b, &n, "pink", vec![apple_song(0)], vec![apple_album("am2", "The Wall", "Pink Floyd")]);
+            assert_eq!(b.search.catalog.albums_found(), 1);
+            assert_eq!(rows(&b).last().map(String::as_str), Some("song a0"));
+        }
+
+        #[test]
+        fn the_cursor_starts_below_a_header_when_only_albums_match() {
+            // "various" is only the compilation's album artist: no song matches, one album does.
+            let mut a = app_with(library());
+            typed(&mut a, "various");
+            assert!(a.search_results().is_empty());
+            assert_eq!(rows(&a), ["[Albums]", "album Now Hear This"]);
+            assert_eq!(selected(&a), "album Now Hear This");
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'k');
+            ch(&mut a, 'g');
+            assert_eq!(selected(&a), "album Now Hear This", "Up and Home stay below the header");
+
+            // With Apple Music hooked up, its answer comes below; the cursor stays on the album.
+            let (mut b, _searches, _albums, n) = hooked();
+            typed(&mut b, "various");
+            answer(&mut b, &n, "various", vec![], vec![apple_album("am5", "Various Hits", "Various Artists")]);
+            assert_eq!(rows(&b), ["[Albums]", "album Now Hear This", "[Apple Music]", "[Albums on Apple Music]", "album Various Hits"]);
+            assert_eq!(selected(&b), "album Now Hear This");
+            key(&mut b, KeyCode::Esc);
+            ch(&mut b, 'j');
+            assert_eq!(selected(&b), "album Various Hits", "over two headers in a row");
+            ch(&mut b, 'k');
+            assert_eq!(selected(&b), "album Now Hear This");
+
+            // Nothing in the library: the cursor waits on the Apple Music header until its albums
+            // come, then moves onto the first.
+            let (mut c, _searches, _albums, n) = hooked();
+            typed(&mut c, "meddle");
+            assert_eq!(rows(&c), ["[Apple Music]"]);
+            answer(&mut c, &n, "meddle", vec![], vec![apple_album("am3", "Meddle", "Pink Floyd")]);
+            assert_eq!(selected(&c), "album Meddle");
+        }
+
+        #[test]
+        fn enter_on_a_library_album_opens_it_in_place_and_esc_goes_back_to_where_the_cursor_was() {
+            let (mut a, _searches, asked, n) = hooked();
+            pink(&mut a, &n);
+            sent(&mut a);
+            // From the search box: Down over five songs, over the header, then one more.
+            for _ in 0..7 {
+                key(&mut a, KeyCode::Down);
+            }
+            assert!(a.search_focused());
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+            key(&mut a, KeyCode::Enter);
+            let open = a.search_album().expect("opened");
+            assert_eq!(open.open.item.name, "The Dark Side of the Moon");
+            assert!(!open.from_catalog && open.loading.is_none());
+            assert_eq!(opened_ids(&a), ["r1", "r2", "r3"], "in track order");
+            assert!(!a.search_focused(), "the keys act on the album now");
+            assert!(asked.borrow().is_empty(), "a library album needs no worker");
+            assert!(sent(&mut a).is_empty(), "opening plays nothing");
+
+            // Enter on a track: it plays and the rest of the album follows.
+            ch(&mut a, 'j');
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(cur(&a), "r2");
+            assert_eq!(queue_ids(&a), ["r2", "r3"]);
+            assert_eq!(sent(&mut a), vec![play("r2"), prefetch(&["r3"])]);
+            assert!(a.search_album().is_some(), "still open, as on the Albums view");
+
+            // Esc: the results again, the cursor where it was.
+            key(&mut a, KeyCode::Esc);
+            assert!(a.search_album().is_none());
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+            assert_eq!(rows(&a), PINK);
+            // `/` goes back to the query, closing an opened album on the way.
+            key(&mut a, KeyCode::Enter);
+            assert!(a.search_album().is_some());
+            ch(&mut a, '/');
+            assert!(a.search_focused() && a.search_album().is_none());
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+        }
+
+        #[test]
+        fn enter_on_an_apple_music_album_shows_loading_until_its_tracks_come_and_stale_ones_are_ignored() {
+            let (mut a, _searches, asked, n) = hooked();
+            pink(&mut a, &n);
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'G');
+            ch(&mut a, 'k');
+            assert_eq!(selected(&a), "album Animals");
+            sent(&mut a);
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(*asked.borrow(), ["am1"], "the worker is asked for its tracks");
+            let open = a.search_album().expect("opened");
+            assert!(open.from_catalog);
+            assert_eq!(open.loading.as_deref(), Some("am1"));
+            assert!(open.open.songs.is_empty());
+            // Nothing to play yet.
+            ch(&mut a, 'j');
+            key(&mut a, KeyCode::Enter);
+            assert!(sent(&mut a).is_empty());
+            assert!(a.queue().is_empty());
+
+            // An answer for another album changes nothing; this album's tracks come later.
+            a.take_dirty();
+            album_tracks(&mut a, &n, "am3", vec![apple_song(30)]);
+            assert_eq!(a.search_album().unwrap().loading.as_deref(), Some("am1"));
+            assert!(!a.take_dirty());
+            album_tracks(&mut a, &n, "am1", (10..14).map(apple_song).collect());
+            assert!(a.take_dirty());
+            assert_eq!(a.search_album().unwrap().loading, None);
+            assert_eq!(opened_ids(&a), ["a10", "a11", "a12", "a13"]);
+            // The same answer again (the worker's memory) is no news.
+            album_tracks(&mut a, &n, "am1", vec![apple_song(99)]);
+            assert_eq!(opened_ids(&a), ["a10", "a11", "a12", "a13"]);
+            assert!(!a.take_dirty());
+
+            // Enter on a track plays it and queues the rest of the album.
+            ch(&mut a, 'j');
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(cur(&a), "a11");
+            assert_eq!(queue_ids(&a), ["a11", "a12", "a13"]);
+            assert_eq!(sent(&mut a), vec![play("a11"), prefetch(&["a12", "a13"])]);
+            key(&mut a, KeyCode::Esc);
+            assert_eq!(selected(&a), "album Animals");
+
+            // Opened, left before its tracks came, another opened: the first answer is stale.
+            ch(&mut a, 'j');
+            key(&mut a, KeyCode::Enter);
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'k');
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(*asked.borrow(), ["am1", "am3", "am1"]);
+            album_tracks(&mut a, &n, "am3", vec![apple_song(30)]);
+            assert!(a.search_album().unwrap().open.songs.is_empty(), "Meddle's tracks are not Animals'");
+            album_tracks(&mut a, &n, "am1", vec![apple_song(10)]);
+            assert_eq!(opened_ids(&a), ["a10"]);
+
+            // Tracks that could not be loaded: nothing to play, and Esc still goes back.
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'j');
+            key(&mut a, KeyCode::Enter);
+            album_tracks(&mut a, &n, "am3", vec![]);
+            let open = a.search_album().unwrap();
+            assert!(open.loading.is_none() && open.open.songs.is_empty());
+            sent(&mut a);
+            key(&mut a, KeyCode::Enter);
+            assert!(sent(&mut a).is_empty());
+            key(&mut a, KeyCode::Esc);
+            assert_eq!(selected(&a), "album Meddle");
+        }
+
+        #[test]
+        fn p_and_s_play_an_album_opened_from_search_once_it_has_tracks() {
+            let (mut a, _searches, _asked, n) = hooked();
+            pink(&mut a, &n);
+            key(&mut a, KeyCode::Esc);
+            let offered = |a: &TestApp| crate::ui::hint_line(a.list_open(), 500).contains("P play all  S shuffle all");
+            assert!(!a.list_open() && !offered(&a), "not on the results");
+
+            // A library album: P plays it all in order from its first track, shuffle off.
+            for _ in 0..7 {
+                ch(&mut a, 'j');
+            }
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+            key(&mut a, KeyCode::Enter);
+            assert!(a.list_open() && offered(&a));
+            ch(&mut a, 's');
+            assert!(a.queue().shuffle());
+            ch(&mut a, 'j');
+            ch(&mut a, 'j');
+            sent(&mut a);
+            ch(&mut a, 'P');
+            assert!(!a.queue().shuffle(), "P turns shuffle off");
+            assert_eq!(sent(&mut a), vec![play("r1"), prefetch(&["r2", "r3"])], "from the first track, wherever the cursor is");
+            assert_eq!(queue_ids(&a), ["r1", "r2", "r3"]);
+            assert_eq!(a.queue().pos(), Some(0));
+            // S: shuffle on, the whole album from a random track.
+            let mut firsts = std::collections::HashSet::new();
+            for _ in 0..16 {
+                ch(&mut a, 'S');
+                assert!(a.queue().shuffle());
+                let mut q = queue_ids(&a);
+                q.sort();
+                assert_eq!(q, ["r1", "r2", "r3"], "the whole album, nothing else");
+                assert_eq!(a.queue().pos(), Some(0), "the chosen track plays first");
+                assert_eq!(sent(&mut a)[0], play(&cur(&a)));
+                firsts.insert(cur(&a));
+            }
+            assert!(firsts.len() > 1, "a random track starts: {firsts:?}");
+            assert!(a.search_album().is_some(), "still open");
+
+            // An Apple Music album: nothing to play while its tracks load, and P and S are not
+            // offered (the screen shows "Loading..." instead of the action line).
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'G');
+            ch(&mut a, 'k');
+            assert_eq!(selected(&a), "album Animals");
+            key(&mut a, KeyCode::Enter);
+            assert!(a.search_album().is_some_and(|al| al.loading.is_some()));
+            assert!(!a.list_open() && !offered(&a));
+            let before = queue_ids(&a);
+            sent(&mut a);
+            ch(&mut a, 'P');
+            ch(&mut a, 'S');
+            assert!(sent(&mut a).is_empty());
+            assert_eq!(queue_ids(&a), before);
+            // Its tracks came: P and S play them.
+            album_tracks(&mut a, &n, "am1", (10..14).map(apple_song).collect());
+            assert!(a.list_open() && offered(&a));
+            ch(&mut a, 'j');
+            sent(&mut a);
+            ch(&mut a, 'P');
+            assert!(!a.queue().shuffle());
+            assert_eq!(sent(&mut a), vec![play("a10"), prefetch(&["a11", "a12"])]);
+            assert_eq!(queue_ids(&a), ["a10", "a11", "a12", "a13"]);
+            ch(&mut a, 'S');
+            assert!(a.queue().shuffle());
+            let mut q = queue_ids(&a);
+            q.sort();
+            assert_eq!(q, ["a10", "a11", "a12", "a13"]);
+            assert_eq!(sent(&mut a)[0], play(&cur(&a)));
+            // `s` turns shuffle off for the queue: the album's order again, on the same track.
+            let playing_now = cur(&a);
+            ch(&mut a, 's');
+            assert_eq!(queue_ids(&a), ["a10", "a11", "a12", "a13"]);
+            assert_eq!(cur(&a), playing_now);
+
+            // An album whose tracks could not be loaded offers nothing either.
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'G');
+            key(&mut a, KeyCode::Enter);
+            album_tracks(&mut a, &n, "am3", vec![]);
+            assert!(a.search_album().is_some_and(|al| al.loading.is_none()));
+            assert!(!a.list_open() && !offered(&a));
+        }
+
+        #[test]
+        fn apple_music_albums_the_library_holds_are_dropped_even_when_the_search_does_not_show_them() {
+            // Thirty Pink Floyd albums: the Albums section shows 25 of them.
+            let songs: Vec<Song> = (0..30).map(|i| track(&format!("p{i}"), &format!("Track {i}"), "Pink Floyd", &format!("Record {i:02}"), 1)).collect();
+            let mut a = app_with(songs);
+            a.set_catalog_search(|_| {});
+            let (n, inbox) = inbox();
+            a.set_inbox(inbox);
+            typed(&mut a, "pink");
+            assert_eq!(a.search_album_results().len(), ALBUM_RESULTS);
+            assert!(!names(a.search_album_results()).contains(&"Record 29"));
+            answer(&mut a, &n, "pink", vec![], vec![apple_album("am29", "Record 29", "Pink Floyd"), apple_album("am1", "Animals", "Pink Floyd")]);
+            assert_eq!(names(a.catalog_albums()), ["Animals"], "Record 29 is in the library, shown or not");
+            assert_eq!(a.search.catalog.albums_found(), 2);
+
+            // A misspelt query: the library finds nothing, Apple Music's fuzzy search still finds
+            // the user's own album.
+            typed(&mut a, " flyod");
+            assert!(a.search_album_results().is_empty() && a.search_results().is_empty());
+            answer(&mut a, &n, "pink flyod", vec![], vec![apple_album("am3", "RECORD 03", "pink floyd"), apple_album("am1", "Animals", "Pink Floyd")]);
+            assert_eq!(names(a.catalog_albums()), ["Animals"]);
+            assert_eq!(rows(&a), ["[Apple Music]", "[Albums on Apple Music]", "album Animals"]);
+        }
+
+        #[test]
+        fn without_an_album_worker_an_apple_music_album_opens_with_nothing_to_play() {
+            let mut a = app_with(library());
+            let (n, inbox) = inbox();
+            a.set_catalog_search(|_| {});
+            a.set_inbox(inbox);
+            typed(&mut a, "pink");
+            answer(&mut a, &n, "pink", vec![], vec![apple_album("am1", "Animals", "Pink Floyd")]);
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'G');
+            key(&mut a, KeyCode::Enter);
+            let open = a.search_album().expect("opened");
+            assert!(open.loading.is_none() && open.open.songs.is_empty());
+        }
+
+        #[test]
+        fn the_song_under_the_cursor_is_prefetched_in_an_opened_album_and_an_album_row_prefetches_nothing() {
+            let (mut a, _searches, _asked, n) = hooked();
+            a.on_engine_event(Event::Ready { startup_ms: 1 });
+            a.enable_highlight_prefetch();
+            pink(&mut a, &n);
+            key(&mut a, KeyCode::Esc);
+            for _ in 0..5 {
+                ch(&mut a, 'j');
+            }
+            sent(&mut a);
+            ch(&mut a, 'j');
+            assert_eq!(selected(&a), "album The Wall");
+            assert_eq!(sent(&mut a), vec![prefetch(&[])], "no song under the cursor");
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(opened_ids(&a), ["w1", "w2"]);
+            assert_eq!(sent(&mut a), vec![prefetch(&["w1"])], "the album's first track");
+            ch(&mut a, 'j');
+            assert_eq!(sent(&mut a), vec![prefetch(&["w2"])]);
+            key(&mut a, KeyCode::Esc);
+            assert_eq!(sent(&mut a), vec![prefetch(&[])]);
+
+            // An Apple Music album: nothing while it loads, its first track once it came.
+            ch(&mut a, 'G');
+            sent(&mut a);
+            key(&mut a, KeyCode::Enter);
+            assert!(sent(&mut a).is_empty());
+            album_tracks(&mut a, &n, "am3", vec![apple_song(30), apple_song(31)]);
+            assert_eq!(sent(&mut a), vec![prefetch(&["a30"])]);
+        }
+
+        #[test]
+        fn a_and_shift_a_on_albums_in_search_queue_what_they_can() {
+            let (mut a, _searches, _asked, n) = hooked();
+            pink(&mut a, &n);
+            key(&mut a, KeyCode::Esc);
+            for _ in 0..6 {
+                ch(&mut a, 'j');
+            }
+            assert_eq!(selected(&a), "album The Wall");
+            ch(&mut a, 'a');
+            assert_eq!(queue_ids(&a), ["w1", "w2"], "a on a library album queues all of it");
+            assert_eq!(a.status(), Some("Added to the queue: 2 songs"));
+            // An Apple Music album's tracks are known once it is open.
+            ch(&mut a, 'G');
+            ch(&mut a, 'A');
+            assert_eq!(queue_ids(&a), ["w1", "w2"]);
+            assert_eq!(a.status(), Some("Open the album (Enter) to add its songs"));
+            key(&mut a, KeyCode::Enter);
+            album_tracks(&mut a, &n, "am3", vec![apple_song(30), apple_song(31)]);
+            ch(&mut a, 'j');
+            ch(&mut a, 'a');
+            assert_eq!(queue_ids(&a), ["w1", "w2", "a31"], "a in an opened album adds the track");
+        }
+
+        #[test]
+        fn a_library_reload_keeps_an_opened_album_and_a_new_query_closes_it() {
+            let (mut a, searches, _asked, n) = hooked();
+            pink(&mut a, &n);
+            key(&mut a, KeyCode::Esc);
+            ch(&mut a, 'G');
+            for _ in 0..4 {
+                ch(&mut a, 'k');
+            }
+            assert_eq!(selected(&a), "album The Dark Side of the Moon");
+            key(&mut a, KeyCode::Enter);
+            let asked_before = searches.borrow().len();
+            // A sync finished: the same query is searched again, the album stays open over it.
+            n.send(Update::LibraryChanged("Library up to date".into()));
+            a.poll_inbox();
+            a.prepare();
+            assert_eq!(a.search_album().map(|al| al.open.item.name.as_str()), Some("The Dark Side of the Moon"));
+            assert_eq!(searches.borrow().len(), asked_before, "the same query: Apple Music is not asked again");
+            key(&mut a, KeyCode::Esc);
+            assert_eq!(selected(&a), "album The Dark Side of the Moon", "the results' cursor stayed put");
+            // A new query (typed after `/`, which closes it anyway) never shows an old album.
+            key(&mut a, KeyCode::Enter);
+            ch(&mut a, '/');
+            typed(&mut a, " dark");
+            assert!(a.search_album().is_none());
+            assert_eq!(names(a.search_album_results()), ["The Dark Side of the Moon"]);
+        }
+
+        #[test]
+        fn the_largest_search_list_moves_and_opens_albums_within_a_loose_limit() {
+            // Largest plausible search view: a full page of library songs (SEARCH_LIMIT), a full
+            // Albums section, and 25 Apple Music songs and 25 Apple Music albums below them.
+            let mut a = app_with((0..2_000).map(|i| song(i, true)).collect());
+            let asked: Asked = Rc::default();
+            let log = asked.clone();
+            a.set_catalog_search(|_| {});
+            a.set_album_fetcher(move |id| log.borrow_mut().push(id));
+            let (n, inbox) = inbox();
+            a.set_inbox(inbox);
+            typed(&mut a, "album 1");
+            assert_eq!(a.search_results().len(), SEARCH_LIMIT);
+            assert_eq!(a.search_album_results().len(), ALBUM_RESULTS);
+            let albums: Vec<Album> = (0..25).map(|i| apple_album(&format!("am{i}"), &format!("Apple Album {i}"), "Someone Else")).collect();
+            answer(&mut a, &n, "album 1", (0..25).map(apple_song).collect(), albums);
+            let len = SEARCH_LIMIT + 1 + ALBUM_RESULTS + 1 + 25 + 1 + 25;
+            assert_eq!(a.search.row_count(), len);
+            key(&mut a, KeyCode::Esc);
+
+            let t = Instant::now();
+            // Every row, one step at a time, down and back up.
+            for _ in 0..len {
+                ch(&mut a, 'j');
+            }
+            assert_eq!(selected(&a), "album Apple Album 24");
+            for _ in 0..len {
+                ch(&mut a, 'k');
+            }
+            assert_eq!(a.search.cursor.selected, 0);
+            // The far ends, a thousand times; then open and leave the last album 200 times.
+            for _ in 0..1000 {
+                ch(&mut a, 'G');
+                ch(&mut a, 'g');
+            }
+            ch(&mut a, 'G');
+            for _ in 0..200 {
+                key(&mut a, KeyCode::Enter);
+                key(&mut a, KeyCode::Esc);
+            }
+            let took = t.elapsed();
+            assert_eq!(asked.borrow().len(), 200);
+            assert_eq!(selected(&a), "album Apple Album 24");
+            eprintln!("{len} search rows: 2 x {len} steps, 2,000 jumps, 200 opens: {took:?}");
+            assert!(took < Duration::from_millis(1500), "took {took:?}");
         }
     }
 

@@ -56,7 +56,7 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     let query: String = first.artist.split_whitespace().next().unwrap_or("a").to_lowercase();
 
     let launched = Instant::now();
-    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search });
+    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search, ..Saved::default() });
     app.set_rows(30);
     app.enable_auto_warm();
     app.enable_highlight_prefetch();
@@ -134,7 +134,7 @@ fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
     std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
     let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
     let (notifier, inbox) = prestissimo_tui::inbox();
-    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search });
+    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search, ..Saved::default() });
     app.set_inbox(inbox);
     let online = prestissimo_tui::online::start(notifier);
     app.set_catalog_search(move |q| {

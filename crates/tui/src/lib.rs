@@ -8,6 +8,7 @@
 //! only the visible rows of any list.
 
 pub mod app;
+pub mod autoplay;
 pub mod catalog;
 pub mod control;
 pub mod engine;
@@ -310,7 +311,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("prestissimo-save-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
-        let mut app = App::new(FakeCatalog::demo(1000), RecordingEngine::default(), Saved { volume: 0.5, view: View::Songs });
+        let mut app = App::new(FakeCatalog::demo(1000), RecordingEngine::default(), Saved { volume: 0.5, view: View::Songs, ..Saved::default() });
         app.resize(200, 60);
         let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
         let (tx, rx) = mpsc::channel();
@@ -330,7 +331,7 @@ mod tests {
         let on_disk = state::load(&path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(stats.saves, 1, "one write once the keys stopped, not one per key: {stats:?}");
-        assert_eq!(on_disk, Saved { volume: 1.0, view: View::Songs });
+        assert_eq!(on_disk, Saved { volume: 1.0, view: View::Songs, ..Saved::default() });
         assert_eq!(stats.ticks, 0, "{stats:?}");
         assert!(stats.wakes <= 11, "one wake per key, none for timers: {stats:?}");
         assert!(took < Duration::from_millis(400 + 1000 + 300 + 300), "the loop took {took:?}");

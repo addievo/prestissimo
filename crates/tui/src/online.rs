@@ -11,16 +11,22 @@
 //!   request has taken longer than [`PATIENCE`] (the answer still comes if it can);
 //! - the fetcher makes that one request.
 //!
-//! Answers go back as [`Update::CatalogResults`] or [`Update::CatalogFailed`] through the
-//! [`Notifier`], which wakes the UI loop. An answer for a query the user has typed past is not
-//! sent (the app would ignore it), but a good one is still remembered.
+//! Answers go back as [`Update::CatalogResults`] (then [`Update::CatalogAlbums`] when Apple
+//! Music found albums too) or [`Update::CatalogFailed`] through the [`Notifier`], which wakes the
+//! UI loop. An answer for a query the user has typed past is not sent (the app would ignore it),
+//! but a good one is still remembered.
+//!
+//! A second, smaller worker ([`start_albums`]) fetches the tracks of an Apple Music album the
+//! user opened from search, answering with [`Update::CatalogAlbumTracks`]: one thread, asleep on
+//! its channel until asked, the latest request winning over any queued behind the one in
+//! flight.
 //!
 //! The Apple Music client is created on the first search that needs one, so a session that never
-//! searches never touches the network from here. The searcher is a [`Searcher`], so tests use a
-//! fake.
+//! searches never touches the network from here. The searcher is a [`Searcher`] and the album
+//! fetcher an [`AlbumFetcher`], so tests use fakes.
 
 use crate::inbox::{Notifier, Update};
-use prestissimo_apple::Song;
+use prestissimo_apple::{Album, Song};
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -32,8 +38,10 @@ pub const DEBOUNCE: Duration = Duration::from_millis(250);
 pub const CACHE_QUERIES: usize = 64;
 /// How long a remembered answer is reused.
 pub const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
-/// Songs asked for per search (the most the API gives per type).
+/// Songs (and albums) asked for per search (the most the API gives per type).
 pub const RESULT_LIMIT: u32 = 25;
+/// How many albums' tracks the album worker remembers.
+pub const ALBUM_CACHE: usize = 16;
 /// Queries shorter than this many characters, after trimming, are never searched.
 pub const MIN_QUERY_CHARS: usize = 2;
 /// How long a request may take before the search view says Apple Music did not answer. The
@@ -57,18 +65,27 @@ pub fn searchable(query: &str) -> bool {
     query.trim().chars().nth(MIN_QUERY_CHARS - 1).is_some()
 }
 
-/// Searches Apple Music's catalogue: up to `limit` songs for `term`, or a short message saying
-/// why not ("offline", "Apple Music did not answer"), shown as is in the search view.
-pub trait Searcher: Send + 'static {
-    fn search(&mut self, term: &str, limit: u32) -> Result<Vec<Song>, String>;
+/// What Apple Music's catalogue answered for a search.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub songs: Vec<Song>,
+    pub albums: Vec<Album>,
 }
 
+/// Searches Apple Music's catalogue: up to `limit` songs and up to `limit` albums for `term`, or
+/// a short message saying why not ("offline", "Apple Music did not answer"), shown as is in the
+/// search view.
+pub trait Searcher: Send + 'static {
+    fn search(&mut self, term: &str, limit: u32) -> Result<Found, String>;
+}
+
+/// A closure that finds songs only (tests).
 impl<F> Searcher for F
 where
     F: FnMut(&str, u32) -> Result<Vec<Song>, String> + Send + 'static,
 {
-    fn search(&mut self, term: &str, limit: u32) -> Result<Vec<Song>, String> {
-        self(term, limit)
+    fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
+        self(term, limit).map(|songs| Found { songs, albums: Vec::new() })
     }
 }
 
@@ -81,12 +98,13 @@ pub struct AppleSearcher {
 }
 
 impl Searcher for AppleSearcher {
-    fn search(&mut self, term: &str, limit: u32) -> Result<Vec<Song>, String> {
+    fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
         let client = match self.client.take() {
             Some(c) => c,
             None => prestissimo_apple::Client::new().map_err(|e| short_message(&e))?,
         };
-        let answer = client.search(term, limit).map(|r| r.songs).map_err(|e| short_message(&e));
+        let answer =
+            client.search(term, limit).map(|r| Found { songs: r.songs, albums: r.albums }).map_err(|e| short_message(&e));
         if answer.as_ref().err().is_none_or(|message| keeps_client(message)) {
             self.client = Some(client);
         }
@@ -195,7 +213,7 @@ enum Event {
     /// A query from the search box, and when it arrived.
     Query(String, Instant),
     /// The fetcher's answer for the query it was given.
-    Answer(String, Result<Vec<Song>, String>),
+    Answer(String, Result<Found, String>),
     /// The app dropped its sender.
     Closed,
 }
@@ -237,7 +255,7 @@ struct InFlight {
 struct Coordinator {
     notifier: Notifier,
     tuning: Tuning,
-    cache: Cache,
+    cache: Cache<Found>,
     fetcher: Sender<String>,
     /// The key of the latest query from the app: answers for any other query are not sent.
     latest: String,
@@ -351,9 +369,9 @@ impl Coordinator {
             return;
         }
         let key = query_key(&query);
-        if let Some(songs) = self.cache.get(&key, Instant::now()) {
+        if let Some(found) = self.cache.get(&key, Instant::now()) {
             self.next = None;
-            return self.tell(query, Ok(songs));
+            return self.tell(query, Ok(found));
         }
         let Some(f) = &self.in_flight else { return self.ask(query, key, false) };
         let (slow, same) = (f.given_up, f.key == key);
@@ -375,24 +393,25 @@ impl Coordinator {
     }
 
     /// The fetcher answered: remember a good answer, tell the app, then search what waited.
-    fn answered(&mut self, query: String, answer: Result<Vec<Song>, String>) {
+    fn answered(&mut self, query: String, answer: Result<Found, String>) {
         self.in_flight = None;
-        if let Ok(songs) = &answer {
-            self.cache.put(query_key(&query), songs.clone(), Instant::now());
+        if let Ok(found) = &answer {
+            self.cache.put(query_key(&query), found.clone(), Instant::now());
         }
         // Failures are not remembered: the next search tries again.
         self.tell(query, answer);
         if let Some((query, told)) = self.next.take() {
             let key = query_key(&query);
             match self.cache.get(&key, Instant::now()) {
-                Some(songs) => self.tell(query, Ok(songs)),
+                Some(found) => self.tell(query, Ok(found)),
                 None => self.ask(query, key, told),
             }
         }
     }
 
-    /// Sends an answer to the app, unless the user has typed past its query.
-    fn tell(&self, query: String, answer: Result<Vec<Song>, String>) {
+    /// Sends an answer to the app, unless the user has typed past its query: the songs, then
+    /// the albums when there are any (so the section is answered before its albums come).
+    fn tell(&self, query: String, answer: Result<Found, String>) {
         if query_key(&query) != self.latest {
             return;
         }
@@ -401,38 +420,43 @@ impl Coordinator {
                 sign_in(&self.notifier);
             }
         }
-        self.notifier.send(match answer {
-            Ok(songs) => Update::CatalogResults { query, songs },
-            Err(message) => Update::CatalogFailed { query, message },
-        });
+        match answer {
+            Ok(Found { songs, albums }) => {
+                self.notifier.send(Update::CatalogResults { query: query.clone(), songs });
+                if !albums.is_empty() {
+                    self.notifier.send(Update::CatalogAlbums { query, albums });
+                }
+            }
+            Err(message) => self.notifier.send(Update::CatalogFailed { query, message }),
+        }
     }
 }
 
 /// The last few answers, newest last, each kept for `ttl` from when it was fetched.
-struct Cache {
-    entries: VecDeque<(String, Instant, Vec<Song>)>,
+struct Cache<T> {
+    entries: VecDeque<(String, Instant, T)>,
     capacity: usize,
     ttl: Duration,
 }
 
-impl Cache {
+impl<T: Clone> Cache<T> {
     fn new(capacity: usize, ttl: Duration) -> Self {
         Cache { entries: VecDeque::with_capacity(capacity.min(CACHE_QUERIES)), capacity, ttl }
     }
 
-    /// The songs remembered for `key`, if fetched less than `ttl` ago (a hit counts as recent use).
-    fn get(&mut self, key: &str, now: Instant) -> Option<Vec<Song>> {
+    /// What is remembered for `key`, if fetched less than `ttl` ago (a hit counts as recent use).
+    fn get(&mut self, key: &str, now: Instant) -> Option<T> {
         let i = self.entries.iter().position(|(k, _, _)| k == key)?;
         let entry = self.entries.remove(i)?;
         if now.saturating_duration_since(entry.1) >= self.ttl {
             return None;
         }
-        let songs = entry.2.clone();
+        let value = entry.2.clone();
         self.entries.push_back(entry);
-        Some(songs)
+        Some(value)
     }
 
-    fn put(&mut self, key: String, songs: Vec<Song>, now: Instant) {
+    fn put(&mut self, key: String, value: T, now: Instant) {
         if self.capacity == 0 {
             return;
         }
@@ -440,7 +464,86 @@ impl Cache {
         while self.entries.len() >= self.capacity {
             self.entries.pop_front();
         }
-        self.entries.push_back((key, now, songs));
+        self.entries.push_back((key, now, value));
+    }
+}
+
+// ---- the tracks of Apple Music albums opened from search ----
+
+/// Fetches the tracks of an Apple Music catalogue album (by its catalogue id) in album order, or
+/// a short message saying why not.
+pub trait AlbumFetcher: Send + 'static {
+    fn tracks(&mut self, album_id: &str) -> Result<Vec<Song>, String>;
+}
+
+impl<F> AlbumFetcher for F
+where
+    F: FnMut(&str) -> Result<Vec<Song>, String> + Send + 'static,
+{
+    fn tracks(&mut self, album_id: &str) -> Result<Vec<Song>, String> {
+        self(album_id)
+    }
+}
+
+/// The real album fetcher: its own [`prestissimo_apple::Client`], created on the first album
+/// opened, and dropped (to read the tokens again next time) when Apple Music refused them, as
+/// [`AppleSearcher`] does.
+#[derive(Default)]
+pub struct AppleAlbums {
+    client: Option<prestissimo_apple::Client>,
+}
+
+impl AlbumFetcher for AppleAlbums {
+    fn tracks(&mut self, album_id: &str) -> Result<Vec<Song>, String> {
+        let client = match self.client.take() {
+            Some(c) => c,
+            None => prestissimo_apple::Client::new().map_err(|e| short_message(&e))?,
+        };
+        let answer = client.album_tracks(album_id).map_err(|e| short_message(&e));
+        if answer.as_ref().err().is_none_or(|message| keeps_client(message)) {
+            self.client = Some(client);
+        }
+        answer
+    }
+}
+
+/// Starts the album worker: send it the catalogue id of an album the user opened; its tracks
+/// arrive through `notifier` as [`Update::CatalogAlbumTracks`] (empty when they could not be
+/// loaded). Its thread ends when the returned sender (and every clone of it) is dropped.
+pub fn start_albums(notifier: Notifier) -> Sender<String> {
+    start_albums_with(AppleAlbums::default(), notifier, CACHE_TTL)
+}
+
+/// [`start_albums`] with another fetcher and cache lifetime (tests).
+pub fn start_albums_with<F: AlbumFetcher>(fetcher: F, notifier: Notifier, cache_ttl: Duration) -> Sender<String> {
+    let (requests, from_app) = mpsc::channel::<String>();
+    spawn("catalog-albums", move || album_tracks(from_app, fetcher, notifier, cache_ttl));
+    requests
+}
+
+/// The album worker: asleep until asked. Requests that queued up behind a slow one are settled
+/// to the latest (the app waits only for the album it shows); a remembered album is answered
+/// without a request, and a fetcher that panics answers with no tracks.
+fn album_tracks<F: AlbumFetcher>(from_app: Receiver<String>, mut fetcher: F, notifier: Notifier, ttl: Duration) {
+    let mut cache: Cache<Vec<Song>> = Cache::new(ALBUM_CACHE, ttl);
+    while let Ok(mut album_id) = from_app.recv() {
+        while let Ok(later) = from_app.try_recv() {
+            album_id = later;
+        }
+        let songs = match cache.get(&album_id, Instant::now()) {
+            Some(songs) => songs,
+            None => {
+                let answer = std::panic::catch_unwind(AssertUnwindSafe(|| fetcher.tracks(album_id.trim())))
+                    .unwrap_or_else(|_| Err(NO_ANSWER.to_string()));
+                // Failures (and empty answers) are not remembered: opening it again tries again.
+                let songs = answer.unwrap_or_default();
+                if !songs.is_empty() {
+                    cache.put(album_id.clone(), songs.clone(), Instant::now());
+                }
+                songs
+            }
+        };
+        notifier.send(Update::CatalogAlbumTracks { album_id, songs });
     }
 }
 
@@ -785,7 +888,7 @@ mod tests {
         let mut inner = fake.searcher(Duration::ZERO);
         let searcher = move |term: &str, limit: u32| {
             let _keep = &alive;
-            inner.search(term, limit)
+            inner.search(term, limit).map(|found| found.songs)
         };
         let tx = start_with(searcher, n, tuning(50));
         tx.send("half typed".into()).unwrap();
@@ -849,5 +952,173 @@ mod tests {
     fn the_real_searcher_has_no_client_until_the_first_search() {
         // Constructing it (as `start` does) reads no token and opens no connection.
         assert!(AppleSearcher::default().client.is_none());
+        assert!(AppleAlbums::default().client.is_none());
+    }
+
+    // ---- albums ----
+
+    /// A catalogue that finds one song and, unless the term says "single", one album named
+    /// after the term; counts its searches.
+    #[derive(Clone, Default)]
+    struct WithAlbums {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Searcher for WithAlbums {
+        fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
+            assert_eq!(limit, RESULT_LIMIT);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let term = term.to_lowercase();
+            let albums = if term.contains("single") {
+                Vec::new()
+            } else {
+                vec![Album { catalog_id: Some(format!("al:{term}")), name: format!("Album {term}"), ..Album::default() }]
+            };
+            Ok(Found { songs: vec![song(&format!("id:{term}"))], albums })
+        }
+    }
+
+    /// The catalogue ids of an album answer, as (query, ids).
+    fn albums_of(u: Option<Update>) -> (String, Vec<String>) {
+        match u {
+            Some(Update::CatalogAlbums { query, albums }) => {
+                (query, albums.into_iter().map(|a| a.catalog_id.unwrap_or_default()).collect())
+            }
+            other => panic!("expected catalogue albums, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn albums_follow_the_songs_of_their_answer_also_from_the_cache() {
+        let searcher = WithAlbums::default();
+        let calls = searcher.calls.clone();
+        let (n, answers) = Answers::new();
+        let tx = start_with(searcher, n, tuning(10));
+        tx.send("Neon".into()).unwrap();
+        // The songs first (the section is answered), then its albums, for the query as typed.
+        assert_eq!(answer(answers.next(LONG)), ("Neon".into(), Ok(vec!["id:neon".into()])));
+        assert_eq!(albums_of(answers.next(LONG)), ("Neon".into(), vec!["al:neon".into()]));
+        // The cache answers with both too.
+        tx.send(" neon".into()).unwrap();
+        assert_eq!(answer(answers.next(LONG)).0, " neon");
+        assert_eq!(albums_of(answers.next(LONG)), (" neon".into(), vec!["al:neon".into()]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // No albums found: no album message at all.
+        tx.send("single".into()).unwrap();
+        assert_eq!(answer(answers.next(LONG)), ("single".into(), Ok(vec!["id:single".into()])));
+        assert!(answers.next(Duration::from_millis(100)).is_none(), "nothing more");
+    }
+
+    #[test]
+    fn albums_for_a_query_typed_past_are_not_sent() {
+        let searcher = WithAlbums::default();
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = started.clone();
+        let mut inner = searcher.clone();
+        let slow = move |term: &str, limit: u32| -> Result<Found, String> {
+            log.lock().unwrap().push(term.to_string());
+            std::thread::sleep(Duration::from_millis(150));
+            inner.search(term, limit)
+        };
+        struct Slow<F>(F);
+        impl<F: FnMut(&str, u32) -> Result<Found, String> + Send + 'static> Searcher for Slow<F> {
+            fn search(&mut self, term: &str, limit: u32) -> Result<Found, String> {
+                (self.0)(term, limit)
+            }
+        }
+        let (n, answers) = Answers::new();
+        let tx = start_with(Slow(slow), n, tuning(10));
+        tx.send("first".into()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        tx.send("second".into()).unwrap();
+        // "first" was typed past while it was out: neither its songs nor its albums come.
+        assert_eq!(answer(answers.next(LONG)).0, "second");
+        assert_eq!(albums_of(answers.next(LONG)).0, "second");
+        assert!(answers.next(Duration::from_millis(100)).is_none());
+        assert_eq!(*started.lock().unwrap(), ["first", "second"]);
+    }
+
+    /// The tracks of an album answer, as (album id, song ids).
+    fn tracks_of(u: Option<Update>) -> (String, Vec<String>) {
+        match u {
+            Some(Update::CatalogAlbumTracks { album_id, songs }) => {
+                (album_id, songs.into_iter().map(|s| s.catalog_id.unwrap_or_default()).collect())
+            }
+            other => panic!("expected album tracks, got {other:?}"),
+        }
+    }
+
+    fn tracks(id: &str) -> (String, Vec<String>) {
+        (id.to_string(), vec![format!("{id}/1"), format!("{id}/2")])
+    }
+
+    #[test]
+    fn an_opened_albums_tracks_come_back_remembered_and_a_failure_is_an_empty_answer() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let fetcher = move |id: &str| -> Result<Vec<Song>, String> {
+            log.lock().unwrap().push(id.to_string());
+            match id {
+                "offline" => Err("offline".into()),
+                "boom" => panic!("a bug in the answer reader"),
+                _ => Ok(vec![song(&format!("{id}/1")), song(&format!("{id}/2"))]),
+            }
+        };
+        let (n, answers) = Answers::new();
+        let tx = start_albums_with(fetcher, n, CACHE_TTL);
+        tx.send("1500".into()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)), tracks("1500"));
+        tx.send("offline".into()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)), ("offline".into(), vec![]));
+        tx.send("boom".into()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)), ("boom".into(), vec![]));
+        // Opened again: answered from memory; a failure is asked again.
+        tx.send("1500".into()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)), tracks("1500"));
+        tx.send("offline".into()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)).1, Vec::<String>::new());
+        assert_eq!(*calls.lock().unwrap(), ["1500", "offline", "boom", "offline"]);
+        assert!(answers.next(Duration::from_millis(100)).is_none(), "one answer per request");
+    }
+
+    #[test]
+    fn album_requests_queued_behind_a_slow_one_settle_to_the_latest() {
+        let (release, gate) = mpsc::channel::<()>();
+        let (started_tx, started) = mpsc::channel::<String>();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let fetcher = move |id: &str| -> Result<Vec<Song>, String> {
+            log.lock().unwrap().push(id.to_string());
+            let _ = started_tx.send(id.to_string());
+            if id == "slow" {
+                let _ = gate.recv_timeout(LONG);
+            }
+            Ok(vec![song(&format!("{id}/1")), song(&format!("{id}/2"))])
+        };
+        let (n, answers) = Answers::new();
+        let tx = start_albums_with(fetcher, n, CACHE_TTL);
+        tx.send("slow".into()).unwrap();
+        assert_eq!(started.recv_timeout(LONG).unwrap(), "slow");
+        // The user went back and opened two more while it was out.
+        tx.send("second".into()).unwrap();
+        tx.send("third".into()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(tracks_of(answers.next(LONG)), tracks("slow"));
+        assert_eq!(tracks_of(answers.next(LONG)), tracks("third"));
+        assert!(answers.next(Duration::from_millis(100)).is_none());
+        assert_eq!(*calls.lock().unwrap(), ["slow", "third"]);
+    }
+
+    #[test]
+    fn the_album_thread_ends_when_the_app_drops_the_sender() {
+        let (alive, gone) = mpsc::channel::<()>();
+        let fetcher = move |_: &str| -> Result<Vec<Song>, String> {
+            let _keep = &alive;
+            Ok(Vec::new())
+        };
+        let (n, _answers) = Answers::new();
+        let tx = start_albums_with(fetcher, n, CACHE_TTL);
+        drop(tx);
+        assert_eq!(gone.recv_timeout(LONG), Err(RecvTimeoutError::Disconnected), "the thread ended");
     }
 }

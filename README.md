@@ -83,8 +83,13 @@ engine binary the first time it plays protected audio.
 
 `1` to `5` switch views (`Alt+1` to `Alt+5` also while typing a search), `/` search, `Enter`
 play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p` next and
-previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next, `s` shuffle,
-`r` repeat, `l` lyrics, `q` quit.
+previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next, `s` shuffle
+the queue, `r` repeat, `o` Autoplay, `l` lyrics, `q` quit. In an opened album or playlist, `P` plays
+all of it in order and `S` shuffles all of it.
+
+Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
+last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the
+queue.
 
 The keyboard's media keys, headset buttons and the Windows media overlay work too, also while a
 game has focus.

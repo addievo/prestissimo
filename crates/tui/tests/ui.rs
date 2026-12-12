@@ -24,7 +24,7 @@ fn p95(mut xs: Vec<Duration>) -> Duration {
 }
 
 fn new_app(catalog: FakeCatalog, view: View) -> TestApp {
-    let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view }).with_seed(5);
+    let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view, ..Saved::default() }).with_seed(5);
     app.resize(W, H);
     app
 }
@@ -63,7 +63,7 @@ fn first_full_frame_is_under_50ms_from_app_construction() {
     for view in [View::Search, View::Songs, View::Albums, View::Playlists, View::Queue] {
         let catalog = FakeCatalog::demo(SONGS);
         let t = Instant::now();
-        let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view });
+        let mut app = App::new(catalog, RecordingEngine::default(), Saved { volume: 0.5, view, ..Saved::default() });
         app.resize(W, H);
         let mut term = terminal();
         draw(&mut term, &app);
@@ -565,5 +565,122 @@ fn search_keystrokes_with_25_apple_music_songs_shown_stay_within_budget() {
     let bottom = t.elapsed();
     assert!(bottom < Duration::from_millis(16), "G took {bottom:?}");
     assert!(list_row(&term, "Catalogue Find 24").is_some());
+    assert!(!app.wants_tick());
+}
+
+// ---- albums in the search view ----
+
+#[test]
+fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
+    let track = |id: &str, name: &str, album: &str, n: u32| prestissimo_apple::Song {
+        catalog_id: Some(id.into()),
+        name: name.into(),
+        artist: "Pink Floyd".into(),
+        album: album.into(),
+        album_artist: Some("Pink Floyd".into()),
+        duration_ms: 240_000,
+        track_number: Some(n),
+        year: Some(1973),
+        ..Default::default()
+    };
+    let library = vec![
+        track("r1", "Speak to Me", "The Dark Side of the Moon", 1),
+        track("r2", "Breathe", "The Dark Side of the Moon", 2),
+        track("w1", "In the Flesh?", "The Wall", 1),
+    ];
+    let mut app = new_app(FakeCatalog::new(library), View::Search);
+    let (n, _asked) = hook_catalog(&mut app);
+    let albums_asked: Asked = Default::default();
+    let log = albums_asked.clone();
+    app.set_album_fetcher(move |id| log.borrow_mut().push(id));
+    let mut term = terminal();
+    press(&mut app, KeyCode::Char('/'));
+    for c in "pink".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    answer(&mut app, &n, "pink", vec![catalog_song(1)]);
+    let animals = prestissimo_apple::Album {
+        catalog_id: Some("am1".into()),
+        name: "Animals".into(),
+        artist: "Pink Floyd".into(),
+        year: Some(1977),
+        track_count: Some(5),
+        ..Default::default()
+    };
+    n.send(prestissimo_tui::Update::CatalogAlbums { query: "pink".into(), albums: vec![animals] });
+    app.poll_inbox();
+    draw(&mut term, &app);
+    let s = screen(&term);
+    assert!(s[1].contains("3 songs · 2 albums · 2 on Apple Music"), "{}", s[1]);
+    // Three library songs (rows 3 to 5), then the Albums section: name, artist, year, songs.
+    assert!(s[5].contains("Speak to Me"), "{}", s[5]);
+    assert!(s[6].contains("Albums") && s[6].contains("2 albums") && s[6].contains('─'), "{}", s[6]);
+    let title_x = s[6].find("Albums").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(title_x, 6)].fg, Color::Rgb(250, 45, 85));
+    for (y, album, songs) in [(7, "The Wall", "1 song"), (8, "The Dark Side of the Moon", "2 songs")] {
+        let l = &s[y];
+        assert!(l.contains(album) && l.contains("Pink Floyd") && l.contains("1973") && l.trim_end().ends_with(songs), "{l}");
+    }
+    // The Apple Music section: its song, then its albums under their own header.
+    assert!(s[9].contains("Apple Music") && s[9].contains("1 more song"), "{}", s[9]);
+    assert!(s[10].contains("Catalogue Find 01"), "{}", s[10]);
+    assert!(s[11].contains("Albums on Apple Music") && s[11].contains("1 album"), "{}", s[11]);
+    assert!(s[12].contains("Animals") && s[12].contains("1977") && s[12].trim_end().ends_with("5 songs"), "{}", s[12]);
+
+    // The cursor steps over the Albums header onto the albums.
+    press(&mut app, KeyCode::Esc);
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
+    draw(&mut term, &app);
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(1, 8)].bg, Color::Rgb(46, 46, 58), "The Dark Side of the Moon is selected");
+    assert_ne!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "a header never is");
+
+    // Enter opens it in place: a breadcrumb, then its tracks like an opened album, under its
+    // action line and the column headings; the help bar offers P and S.
+    let bottom = |term: &Terminal<TestBackend>| screen(term)[(H - 1) as usize].clone();
+    assert!(!bottom(&term).contains("P play all"), "{}", bottom(&term));
+    press(&mut app, KeyCode::Enter);
+    draw(&mut term, &app);
+    let s = screen(&term);
+    assert!(s[1].starts_with(" Search › The Dark Side of the Moon · Pink Floyd"), "{}", s[1]);
+    assert!(s[2].contains(ui::ACTIONS), "the action line on the first list row: {}", s[2]);
+    assert!(s[3].contains("Title") && s[3].contains("Artist"), "{}", s[3]);
+    assert!(bottom(&term).contains("P play all  S shuffle all"), "{}", bottom(&term));
+    assert_eq!(list_row(&term, "Speak to Me"), Some(4));
+    assert_eq!(list_row(&term, "Breathe"), Some(5));
+    assert!(list_row(&term, "In the Flesh?").is_none(), "the results are not shown under it");
+    // Esc: the results again, the album still selected.
+    press(&mut app, KeyCode::Esc);
+    draw(&mut term, &app);
+    assert!(screen(&term)[1].starts_with(" / pink"), "{}", screen(&term)[1]);
+    assert_eq!(term.backend().buffer()[(1, 8)].bg, Color::Rgb(46, 46, 58));
+
+    // An Apple Music album says "Loading..." until its tracks come from the album worker.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(*albums_asked.borrow(), ["am1"]);
+    draw(&mut term, &app);
+    let s = screen(&term);
+    assert!(s[1].starts_with(" Search › Animals · Pink Floyd · Apple Music"), "{}", s[1]);
+    assert!(find(&term, "Loading...").is_some());
+    // Nothing to play yet: no action line, and the help bar does not offer P and S.
+    assert!(!s[2].contains(ui::ACTIONS), "{}", s[2]);
+    assert!(!bottom(&term).contains("P play all"), "{}", bottom(&term));
+    n.send(prestissimo_tui::Update::CatalogAlbumTracks { album_id: "am1".into(), songs: vec![catalog_song(5), catalog_song(6)] });
+    app.poll_inbox();
+    assert!(app.take_dirty());
+    draw(&mut term, &app);
+    assert!(find(&term, "Loading...").is_none());
+    assert!(screen(&term)[2].contains(ui::ACTIONS), "{}", screen(&term)[2]);
+    assert!(bottom(&term).contains("P play all  S shuffle all"), "{}", bottom(&term));
+    assert_eq!(list_row(&term, "Catalogue Find 05"), Some(4));
+    assert_eq!(list_row(&term, "Catalogue Find 06"), Some(5));
+    // Idle afterwards.
+    app.poll_inbox();
+    app.prepare();
+    assert!(!app.take_dirty());
     assert!(!app.wants_tick());
 }

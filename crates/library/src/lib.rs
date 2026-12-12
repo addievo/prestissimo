@@ -26,6 +26,7 @@ macro_rules! song_columns_s {
     };
 }
 
+mod album_search;
 mod apple_source;
 mod codec;
 mod fold;
@@ -89,6 +90,8 @@ pub struct SyncStats {
 /// `schema.rs`).
 pub struct Library {
     conn: Connection,
+    /// The albums as album search reads them, built on its first use (see `album_search.rs`).
+    album_index: std::cell::RefCell<Option<album_search::AlbumIndex>>,
 }
 
 impl std::fmt::Debug for Library {
@@ -181,7 +184,7 @@ impl Library {
             );
         }
         rank::register(&conn)?;
-        Ok(Library { conn })
+        Ok(Library { conn, album_index: Default::default() })
     }
 
     /// Runs `f` on one consistent snapshot of the database, after checking inside that snapshot
@@ -255,7 +258,7 @@ impl Library {
         schema::configure(&conn)?;
         schema::ensure(&mut conn)?;
         rank::register(&conn)?;
-        Ok(Library { conn })
+        Ok(Library { conn, album_index: Default::default() })
     }
 
     /// Replaces the whole library with what `source` returns. Everything is fetched first, then
@@ -266,7 +269,11 @@ impl Library {
         source: &dyn LibrarySource,
         progress: &mut dyn FnMut(SyncProgress),
     ) -> Result<SyncStats> {
-        sync::sync(&mut self.conn, source, progress)
+        let stats = sync::sync(&mut self.conn, source, progress);
+        // This connection's own commits leave its `data_version` as it was: the album index
+        // cannot notice them, so it is dropped here (rebuilt by the next album search).
+        *self.album_index.get_mut() = None;
+        stats
     }
 
     /// Up to `limit` songs matching every whitespace-separated term of `query` as a prefix of a
@@ -276,6 +283,26 @@ impl Library {
     /// terms (rather than ignore some of them).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Song>> {
         search::search(&self.conn, query, limit)
+    }
+
+    /// Up to `limit` library albums whose title or album artist matches every whitespace-
+    /// separated term of `query` as a prefix of a word, with the folding of [`Library::search`]
+    /// (a term may hit the title and another the artist). Best matches first: albums whose terms
+    /// all hit the title, then fewer artist-only terms, then shorter titles. An empty query (or
+    /// one with no letters or digits), and one with more than 32 distinct terms, return nothing.
+    ///
+    /// The first album search after opening or after a sync reads every album once (a few
+    /// milliseconds for thousands of albums); later ones only scan memory.
+    pub fn search_albums(&self, query: &str, limit: usize) -> Result<Vec<Album>> {
+        album_search::search(&self.conn, &self.album_index, query, limit)
+    }
+
+    /// For each of `albums` (Apple Music's, say), whether the library already holds it: an album
+    /// with the same catalogue id, or with the same title and album artist once folded as search
+    /// folds them. Reads the album search's in-memory index (built here if need be), so asking
+    /// about a page of albums only looks them up in memory.
+    pub fn owned_albums(&self, albums: &[Album]) -> Result<Vec<bool>> {
+        album_search::owned(&self.conn, &self.album_index, albums)
     }
 
     /// One page of the library in the given order.
@@ -316,18 +343,7 @@ impl Library {
             "SELECT catalog_id, library_id, name, artist, year, track_count, artwork, date_added \
              FROM albums WHERE id > ?1 ORDER BY id LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![to_i64(offset), to_i64(limit)], |r| {
-            Ok(Album {
-                catalog_id: r.get(0)?,
-                library_id: r.get(1)?,
-                name: r.get(2)?,
-                artist: r.get(3)?,
-                year: r.get(4)?,
-                track_count: r.get(5)?,
-                artwork: r.get(6)?,
-                date_added: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![to_i64(offset), to_i64(limit)], row_to_album)?;
         collect(rows, limit)
     }
 
@@ -545,6 +561,21 @@ pub(crate) fn row_to_song(r: &Row<'_>) -> rusqlite::Result<Song> {
         artwork: r.get(11)?,
         explicit: r.get(12)?,
         date_added: r.get(13)?,
+    })
+}
+
+/// Reads one album from `catalog_id, library_id, name, artist, year, track_count, artwork,
+/// date_added`.
+pub(crate) fn row_to_album(r: &Row<'_>) -> rusqlite::Result<Album> {
+    Ok(Album {
+        catalog_id: r.get(0)?,
+        library_id: r.get(1)?,
+        name: r.get(2)?,
+        artist: r.get(3)?,
+        year: r.get(4)?,
+        track_count: r.get(5)?,
+        artwork: r.get(6)?,
+        date_added: r.get(7)?,
     })
 }
 

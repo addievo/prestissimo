@@ -107,6 +107,11 @@ fn run(headless: bool) -> anyhow::Result<()> {
         app.set_catalog_search(move |query| {
             let _ = online.send(query);
         });
+        // An Apple Music album opened from search gets its tracks off the UI thread too.
+        let albums = prestissimo_tui::online::start_albums(notifier.clone());
+        app.set_album_fetcher(move |album_id| {
+            let _ = albums.send(album_id);
+        });
     }
     {
         // Not signed in, or Apple refused the sign-in: Apple's sign-in window opens by itself.
@@ -114,6 +119,14 @@ fn run(headless: bool) -> anyhow::Result<()> {
         app.set_sign_in(move || {
             let n = n.clone();
             prestissimo_tui::signin::request(Trigger::User, move |f| n.send(Update::SignInFinished(f)));
+        });
+    }
+    {
+        // Autoplay, in both modes: when the queue is about to run out, songs like its last one
+        // are found off the UI thread (no network until the first time that happens).
+        let autoplay = prestissimo_tui::autoplay::start(notifier.clone());
+        app.set_autoplay_source(move |request| {
+            let _ = autoplay.send(request);
         });
     }
     if empty {

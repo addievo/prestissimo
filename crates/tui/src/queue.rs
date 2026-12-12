@@ -3,6 +3,9 @@
 //!
 //! Songs are shared (`Arc`) with the lists they came from, so queueing a 50,000-song playlist
 //! copies pointers, not songs.
+//!
+//! Autoplay songs (added when the queue is about to run out, see [`crate::autoplay`]) stay at the
+//! end: songs the user adds go before the Autoplay songs still to come, and shuffle keeps them last.
 
 use crate::rng::Rng;
 use prestissimo_apple::Song;
@@ -39,6 +42,8 @@ impl Repeat {
 pub struct Entry {
     pub seq: u64,
     pub song: Arc<Song>,
+    /// Added by Autoplay (listed under its own header in the queue view).
+    pub autoplay: bool,
 }
 
 /// Invariant: when shuffle is off, `items` is sorted by `seq`.
@@ -49,6 +54,8 @@ pub struct Queue {
     shuffle: bool,
     repeat: Repeat,
     next_seq: u64,
+    /// How many entries are Autoplay's (so a queue without any never scans for them).
+    autoplay: usize,
 }
 
 impl Queue {
@@ -93,22 +100,97 @@ impl Queue {
     /// Replaces the queue with `songs`, the first one current. With shuffle on, the rest are
     /// shuffled and the first stays first.
     pub fn replace<S: Into<Arc<Song>>>(&mut self, songs: impl IntoIterator<Item = S>, rng: &mut Rng) {
-        self.items = songs.into_iter().enumerate().map(|(i, song)| Entry { seq: i as u64, song: song.into() }).collect();
+        self.items = songs.into_iter().enumerate().map(|(i, song)| Entry { seq: i as u64, song: song.into(), autoplay: false }).collect();
         self.next_seq = self.items.len() as u64;
+        self.autoplay = 0;
         self.pos = (!self.items.is_empty()).then_some(0);
         if self.shuffle && self.items.len() > 2 {
             rng.shuffle(&mut self.items[1..]);
         }
     }
 
-    /// Appends to the end of the queue (and of the unshuffled order).
+    /// Appends to the end of the queue (and of the unshuffled order), but before the Autoplay
+    /// songs still to come: those only fill in after everything the user chose.
     pub fn add<S: Into<Arc<Song>>>(&mut self, songs: impl IntoIterator<Item = S>) {
+        match self.next_autoplay() {
+            None => self.push(songs, false),
+            Some(at) => {
+                let songs: Vec<Arc<Song>> = songs.into_iter().map(Into::into).collect();
+                // In the unshuffled order too: before the first of the Autoplay songs to come.
+                let first_seq = self.items[at..].iter().filter(|e| e.autoplay).map(|e| e.seq).min().unwrap_or(self.next_seq);
+                self.splice_at(at, first_seq, songs);
+            }
+        }
+    }
+
+    /// Appends songs Autoplay found, at the very end (and at the end of the unshuffled order).
+    pub fn add_autoplay<S: Into<Arc<Song>>>(&mut self, songs: impl IntoIterator<Item = S>) {
+        self.push(songs, true);
+    }
+
+    fn push<S: Into<Arc<Song>>>(&mut self, songs: impl IntoIterator<Item = S>, autoplay: bool) {
         let songs = songs.into_iter();
         self.items.reserve(songs.size_hint().0);
         for song in songs {
-            self.items.push(Entry { seq: self.next_seq, song: song.into() });
+            self.items.push(Entry { seq: self.next_seq, song: song.into(), autoplay });
             self.next_seq += 1;
+            self.autoplay += autoplay as usize;
         }
+    }
+
+    /// Inserts (not Autoplay) songs at slot `at` with unshuffled places from `first_seq` on;
+    /// every slot at or after that place moves up.
+    fn splice_at(&mut self, at: usize, first_seq: u64, songs: Vec<Arc<Song>>) {
+        let k = songs.len() as u64;
+        if k == 0 {
+            return;
+        }
+        for e in &mut self.items {
+            if e.seq >= first_seq {
+                e.seq += k;
+            }
+        }
+        self.next_seq += k;
+        let new = songs.into_iter().enumerate().map(|(i, song)| Entry { seq: first_seq + i as u64, song, autoplay: false });
+        self.items.splice(at..at, new);
+    }
+
+    /// The slot of the first Autoplay song after the current one (from the start when nothing
+    /// is current).
+    fn next_autoplay(&self) -> Option<usize> {
+        if self.autoplay == 0 {
+            return None;
+        }
+        let from = self.pos.map_or(0, |p| p + 1).min(self.items.len());
+        self.items[from..].iter().position(|e| e.autoplay).map(|i| from + i)
+    }
+
+    /// The slot of the first Autoplay song in play order (where the queue view puts its header).
+    pub fn autoplay_start(&self) -> Option<usize> {
+        if self.autoplay == 0 {
+            return None;
+        }
+        self.items.iter().position(|e| e.autoplay)
+    }
+
+    /// Whether any song in the queue came from Autoplay.
+    pub fn has_autoplay(&self) -> bool {
+        self.autoplay > 0
+    }
+
+    /// Drops the Autoplay songs after the current one (Autoplay was turned off); how many went.
+    pub fn remove_upcoming_autoplay(&mut self) -> usize {
+        let Some(from) = self.next_autoplay() else { return 0 };
+        let before = self.items.len();
+        let mut i = 0;
+        self.items.retain(|e| {
+            let keep = i < from || !e.autoplay;
+            i += 1;
+            keep
+        });
+        let gone = before - self.items.len();
+        self.autoplay -= gone;
+        gone
     }
 
     /// Appends the rest of the list the queue was started from: with shuffle on it is shuffled in
@@ -127,22 +209,11 @@ impl Queue {
     /// and in the unshuffled order.
     pub fn insert_next<S: Into<Arc<Song>>>(&mut self, songs: impl IntoIterator<Item = S>) {
         let songs: Vec<Arc<Song>> = songs.into_iter().map(Into::into).collect();
-        let k = songs.len() as u64;
-        if k == 0 {
-            return;
-        }
         let (at, first_seq) = match self.pos.and_then(|p| self.items.get(p).map(|e| (p, e.seq))) {
             Some((p, seq)) => (p + 1, seq + 1),
             None => (0, 0),
         };
-        for e in &mut self.items {
-            if e.seq >= first_seq {
-                e.seq += k;
-            }
-        }
-        self.next_seq += k;
-        let new = songs.into_iter().enumerate().map(|(i, song)| Entry { seq: first_seq + i as u64, song });
-        self.items.splice(at..at, new);
+        self.splice_at(at, first_seq, songs);
     }
 
     /// Removes a slot that is not the current one.
@@ -150,7 +221,8 @@ impl Queue {
         if i >= self.items.len() || Some(i) == self.pos {
             return false;
         }
-        self.items.remove(i);
+        let gone = self.items.remove(i);
+        self.autoplay -= gone.autoplay as usize;
         if let Some(p) = self.pos.as_mut() {
             if i < *p {
                 *p -= 1;
@@ -213,23 +285,28 @@ impl Queue {
         }
     }
 
-    /// Shuffle on: the current song moves to the front and everything else is shuffled behind it.
-    /// Shuffle off: back to the unshuffled order, still on the same song.
+    /// Shuffle on: the current song moves to the front and everything else is shuffled behind it
+    /// (Autoplay songs stay last). Shuffle off: back to the unshuffled order, still on the same song.
     pub fn set_shuffle(&mut self, on: bool, rng: &mut Rng) {
         if on == self.shuffle {
             return;
         }
         self.shuffle = on;
         if on {
-            match self.pos {
+            let rest = match self.pos {
                 Some(p) => {
                     self.items.swap(0, p);
                     self.pos = Some(0);
-                    if self.items.len() > 2 {
-                        rng.shuffle(&mut self.items[1..]);
-                    }
+                    1
                 }
-                None => rng.shuffle(&mut self.items),
+                None => 0,
+            };
+            if self.items.len() > rest + 1 {
+                rng.shuffle(&mut self.items[rest..]);
+                if self.autoplay > 0 {
+                    // Stable: the user's songs, still shuffled, then Autoplay's.
+                    self.items[rest..].sort_by_key(|e| e.autoplay);
+                }
             }
         } else {
             let current = self.pos.and_then(|p| self.items.get(p)).map(|e| e.seq);
@@ -426,5 +503,72 @@ mod tests {
         assert_eq!(q.upcoming_ids(2), ["0", "1"]);
         q.replace(songs(1), &mut rng);
         assert!(q.upcoming_ids(2).is_empty(), "never prefetches the playing song itself");
+    }
+
+    fn named(ids: &[&str]) -> Vec<Song> {
+        ids.iter().map(|id| Song { catalog_id: Some(id.to_string()), ..Song::default() }).collect()
+    }
+
+    fn autoplay_flags(q: &Queue) -> Vec<bool> {
+        q.entries().iter().map(|e| e.autoplay).collect()
+    }
+
+    #[test]
+    fn autoplay_songs_follow_the_queue_and_the_users_songs_go_before_them() {
+        let mut rng = Rng::new(4);
+        let mut q = Queue::default();
+        q.replace(songs(3), &mut rng);
+        q.jump(2);
+        assert_eq!(q.autoplay_start(), None);
+        assert!(!q.has_autoplay());
+        q.add_autoplay(named(&["x", "y"]));
+        assert_eq!(ids(&q), ["0", "1", "2", "x", "y"]);
+        assert_eq!(autoplay_flags(&q), [false, false, false, true, true]);
+        assert_eq!(q.autoplay_start(), Some(3));
+        assert_eq!(q.upcoming_ids(2), ["x", "y"], "prefetched like any queued song");
+        // `a` (and remote Enqueue) still adds after everything the user chose.
+        q.add(named(&["u"]));
+        assert_eq!(ids(&q), ["0", "1", "2", "u", "x", "y"]);
+        assert_eq!(q.autoplay_start(), Some(4));
+        q.insert_next(named(&["n"]));
+        assert_eq!(ids(&q), ["0", "1", "2", "n", "u", "x", "y"]);
+        // The unshuffled order agrees: shuffling and unshuffling keeps the same list.
+        q.set_shuffle(true, &mut rng);
+        assert_eq!(cur(&q), "2");
+        assert_eq!(autoplay_flags(&q)[5..], [true, true], "Autoplay songs stay last when shuffled");
+        q.set_shuffle(false, &mut rng);
+        assert_eq!(ids(&q), ["0", "1", "2", "n", "u", "x", "y"]);
+        // Playing into the Autoplay songs, a song added goes after the playing one.
+        assert!(q.advance(false) && q.advance(false) && q.advance(false));
+        assert_eq!(cur(&q), "x");
+        q.add(named(&["v"]));
+        assert_eq!(ids(&q), ["0", "1", "2", "n", "u", "x", "v", "y"]);
+        // Turning Autoplay off drops only the ones still to come.
+        assert_eq!(q.remove_upcoming_autoplay(), 1);
+        assert_eq!(ids(&q), ["0", "1", "2", "n", "u", "x", "v"]);
+        assert_eq!(cur(&q), "x");
+        assert!(q.has_autoplay(), "the playing one stays");
+        assert!(q.remove(0));
+        assert_eq!(q.autoplay_start(), Some(4));
+        // A new list leaves no Autoplay songs behind.
+        q.replace(songs(2), &mut rng);
+        assert!(!q.has_autoplay());
+        assert_eq!(q.autoplay_start(), None);
+        q.add(named(&["z"]));
+        assert_eq!(ids(&q), ["0", "1", "z"]);
+    }
+
+    #[test]
+    fn shuffle_with_nothing_current_keeps_autoplay_songs_last_too() {
+        let mut rng = Rng::new(8);
+        let mut q = Queue::default();
+        q.add(songs(10));
+        q.add_autoplay(named(&["x", "y", "w"]));
+        q.set_shuffle(true, &mut rng);
+        assert_eq!(autoplay_flags(&q)[..10], [false; 10]);
+        assert_eq!(autoplay_flags(&q)[10..], [true; 3]);
+        q.set_shuffle(false, &mut rng);
+        let want: Vec<String> = (0..10).map(|i| i.to_string()).chain(["x", "y", "w"].map(String::from)).collect();
+        assert_eq!(ids(&q), want);
     }
 }

@@ -198,6 +198,28 @@ fn catalogue_songs_without_play_params_are_not_playable() {
 }
 
 #[test]
+fn album_tracks_map_in_album_order_without_videos() {
+    // A page of `/v1/catalog/{sf}/albums/{id}/tracks` in the live shape (what `album_tracks`
+    // reads): songs in disc and track order, a music video among them, one song not playable in
+    // this storefront.
+    let body = r#"{"data":[
+      {"id":"1600000301","type":"songs","attributes":{"name":"Opener","artistName":"Duo","albumName":"Record",
+        "durationInMillis":201000,"trackNumber":1,"discNumber":1,"playParams":{"id":"1600000301","kind":"song"}}},
+      {"id":"1600000302","type":"music-videos","attributes":{"name":"Opener (Video)",
+        "playParams":{"id":"1600000302","kind":"musicVideo"}}},
+      {"id":"1600000303","type":"songs","attributes":{"name":"Closer","artistName":"Duo","albumName":"Record",
+        "durationInMillis":180000,"trackNumber":2,"discNumber":1}}
+    ],"next":"/v1/catalog/xx/albums/1600000100/tracks?offset=100"}"#;
+    let p = songs_page(body).unwrap();
+    let got: Vec<_> = p.items.iter().map(|s| (s.name.as_str(), s.catalog_id.as_deref(), s.track_number)).collect();
+    assert_eq!(got, [("Opener", Some("1600000301"), Some(1)), ("Closer", None, Some(2))]);
+    assert!(p.items.iter().all(|s| s.library_id.is_none() && s.album == "Record"));
+    assert_eq!((p.raw, p.next), (3, Some(100)));
+    // The album id goes into the URL path: only an Apple id shape is accepted.
+    assert!(check_id("1600000100").is_ok() && check_id("../1600000100").is_err());
+}
+
+#[test]
 fn ids_that_could_become_path_segments_are_rejected() {
     for ok in ["i.AAAA1111", "p.AbC123", "pl.u-xYz_09", "pl.0123456789abcdef", "1440000001", "a", "-.a"] {
         assert_eq!(check_id(ok).unwrap(), ok);

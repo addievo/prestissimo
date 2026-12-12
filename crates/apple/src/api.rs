@@ -114,6 +114,13 @@ impl Client {
         self.all_pages(&path, &[], wire::songs_page, false, &mut |_, _| {})
     }
 
+    /// The tracks of a catalogue album (its catalogue id), in album order. Music videos are
+    /// skipped; a song that cannot be played in this storefront has no `catalog_id`.
+    pub fn album_tracks(&self, album_id: &str) -> Result<Vec<Song>> {
+        let path = format!("/v1/catalog/{}/albums/{}/tracks", self.storefront, check_id(album_id)?);
+        self.all_pages(&path, &[], wire::songs_page, false, &mut |_, _| {})
+    }
+
     /// Catalogue search over songs, albums, artists and playlists; `limit` per type (1 to 25).
     pub fn search(&self, term: &str, limit: u32) -> Result<SearchResults> {
         let term = term.trim();

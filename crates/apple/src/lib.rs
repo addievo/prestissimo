@@ -3,6 +3,7 @@
 //! Tokens are never printed, logged or written anywhere but the token cache.
 
 mod api;
+mod artists;
 mod client;
 pub mod models;
 mod pages;
