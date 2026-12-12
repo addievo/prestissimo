@@ -21,6 +21,9 @@ fn kind(i: &Item) -> &'static str {
         Item::Artist(_) => "artist",
         Item::Station(s) if s.live => "live-station",
         Item::Station(_) => "station",
+        Item::Category(_) => "category",
+        Item::Show(s) if s.episode => "episode",
+        Item::Show(_) => "show",
     }
 }
 

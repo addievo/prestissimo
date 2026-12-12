@@ -29,6 +29,36 @@ pub struct Station {
     pub artwork: Option<String>,
 }
 
+/// A browse category: a genre, or an editorial room (a mood, an activity, a decade).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+    pub kind: CategoryKind,
+    pub artwork: Option<String>,
+}
+
+/// What a [`Category`] opens: a genre's page (its charts and shelves) or an editorial room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CategoryKind {
+    #[default]
+    Genre,
+    Room,
+}
+
+/// A radio show (a series of episodes) or one episode of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Show {
+    pub id: String,
+    pub name: String,
+    /// The host, the show an episode belongs to, or its date.
+    pub subtitle: String,
+    /// One episode (playable on its own) rather than the series.
+    pub episode: bool,
+    pub artwork: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
 /// One thing on a shelf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -37,6 +67,8 @@ pub enum Item {
     Playlist(Playlist),
     Artist(Artist),
     Station(Station),
+    Category(Category),
+    Show(Show),
 }
 
 /// A titled row of items ("Recently Played", "Top Songs", "Similar Artists").
@@ -87,6 +119,7 @@ pub fn share_url(item: &Item, storefront: &str) -> Option<String> {
         Item::Playlist(p) => ("playlist", p.catalog_id.as_deref()?),
         Item::Artist(a) => ("artist", a.catalog_id.as_deref()?),
         Item::Station(s) => ("station", s.id.as_str()),
+        Item::Category(_) | Item::Show(_) => return None,
     };
     let id = check_id(id).ok()?;
     Some(format!("{ORIGIN}/{sf}/{kind}/{id}"))
@@ -258,7 +291,7 @@ impl Client {
     pub fn station_for(&self, item: &Item) -> Result<Option<Station>> {
         match item {
             Item::Station(s) => Ok(Some(s.clone())),
-            Item::Playlist(_) => Ok(None),
+            Item::Playlist(_) | Item::Category(_) | Item::Show(_) => Ok(None),
             Item::Song(s) => {
                 let id = match (&s.catalog_id, &s.library_id) {
                     (Some(id), _) => Some(id.clone()),

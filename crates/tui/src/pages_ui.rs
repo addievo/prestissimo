@@ -28,6 +28,8 @@ pub fn item_lines(item: &Item) -> (&str, &str) {
         Item::Artist(a) => (&a.name, "Artist"),
         Item::Station(s) if s.live => (&s.name, "Live radio"),
         Item::Station(s) => (&s.name, if s.subtitle.trim().is_empty() { "Station" } else { &s.subtitle }),
+        Item::Category(c) => (&c.name, "Category"),
+        Item::Show(s) => (&s.name, if !s.subtitle.trim().is_empty() { &s.subtitle } else if s.episode { "Episode" } else { "Radio show" }),
     }
 }
 

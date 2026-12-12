@@ -66,7 +66,7 @@ fn rated(item: &Item) -> Result<(&'static str, &str)> {
         Item::Album(a) => pick(&a.catalog_id, &a.library_id, "albums", "library-albums"),
         Item::Playlist(p) => pick(&p.catalog_id, &p.library_id, "playlists", "library-playlists"),
         Item::Station(s) => Ok(("stations", s.id.as_str())),
-        Item::Artist(_) => bail!("artists cannot be rated, only songs, albums, playlists and stations"),
+        Item::Artist(_) | Item::Category(_) | Item::Show(_) => bail!("only songs, albums, playlists and stations can be rated"),
     }
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn add_to_library_request(item: &Item) -> Result<Request> {
         Item::Song(s) => ("songs", s.catalog_id.as_deref(), s.library_id.is_some()),
         Item::Album(a) => ("albums", a.catalog_id.as_deref(), false),
         Item::Playlist(p) => ("playlists", p.catalog_id.as_deref(), p.library_id.is_some()),
-        Item::Artist(_) | Item::Station(_) => bail!("only songs, albums and playlists can be added to the library"),
+        Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => bail!("only songs, albums and playlists can be added to the library"),
     };
     if in_library {
         bail!("it is already in your library");
@@ -110,7 +110,7 @@ pub(crate) fn delete_from_library_request(item: &Item) -> Result<Request> {
         Item::Song(s) => ("songs", s.library_id.as_deref()),
         Item::Album(a) => ("albums", a.library_id.as_deref()),
         Item::Playlist(p) => ("playlists", p.library_id.as_deref()),
-        Item::Artist(_) | Item::Station(_) => bail!("only songs, albums and playlists can be deleted from the library"),
+        Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => bail!("only songs, albums and playlists can be deleted from the library"),
     };
     let id = check_id(id.ok_or_else(|| anyhow!("it is not in your library"))?)?;
     Ok(Request::new(Method::Delete, format!("/v1/me/library/{kind}/{id}")))

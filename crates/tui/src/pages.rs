@@ -1253,6 +1253,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 None => self.status = Some(format!("{} has no page on Apple Music", a.name)),
             },
             Item::Station(s) => self.play_station(s),
+            // Built by the search track (a genre's or a room's page) and the radio track.
+            Item::Category(c) => self.status = Some(format!("{} cannot be opened yet", c.name)),
+            Item::Show(s) => self.status = Some(format!("{} cannot be played yet", s.name)),
         }
         self.dirty = true;
     }
@@ -1360,7 +1363,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     None
                 }
             },
-            Item::Artist(_) | Item::Station(_) => None,
+            Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => None,
         }
     }
 

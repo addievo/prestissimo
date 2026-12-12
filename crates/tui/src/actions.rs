@@ -120,6 +120,8 @@ pub fn item_name(item: &Item) -> &str {
         Item::Playlist(p) => &p.name,
         Item::Artist(a) => &a.name,
         Item::Station(s) => &s.name,
+        Item::Category(c) => &c.name,
+        Item::Show(s) => &s.name,
     }
 }
 
@@ -131,6 +133,9 @@ pub fn kind_name(item: &Item) -> &'static str {
         Item::Playlist(_) => "Playlist",
         Item::Artist(_) => "Artist",
         Item::Station(_) => "Station",
+        Item::Category(_) => "Category",
+        Item::Show(s) if s.episode => "Episode",
+        Item::Show(_) => "Radio show",
     }
 }
 
@@ -143,6 +148,8 @@ pub fn item_detail(item: &Item) -> &str {
         Item::Playlist(p) => p.curator.as_deref().unwrap_or(""),
         Item::Artist(_) => "",
         Item::Station(s) => &s.subtitle,
+        Item::Category(_) => "",
+        Item::Show(s) => &s.subtitle,
     }
 }
 
@@ -154,6 +161,8 @@ fn ids(item: &Item) -> (Option<&str>, Option<&str>) {
         Item::Playlist(p) => (p.catalog_id.as_deref(), p.library_id.as_deref()),
         Item::Artist(a) => (a.catalog_id.as_deref(), a.library_id.as_deref()),
         Item::Station(s) => (Some(s.id.as_str()), None),
+        Item::Category(c) => (Some(c.id.as_str()), None),
+        Item::Show(s) => (Some(s.id.as_str()), None),
     };
     (nonempty(catalog), nonempty(library))
 }
@@ -169,7 +178,7 @@ pub fn rated_kind(item: &Item) -> Option<Rated> {
         Item::Song(_) => Some(Rated::Song),
         Item::Album(_) => Some(Rated::Album),
         Item::Playlist(_) => Some(Rated::Playlist),
-        Item::Artist(_) | Item::Station(_) => None,
+        Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => None,
     }
 }
 
@@ -240,6 +249,8 @@ pub fn choices(item: &Item, rating: Rating) -> Vec<Choice> {
                 v.push(CopyLink);
             }
         }
+        // Their menus come with the search and radio work that brings them in.
+        Item::Category(_) | Item::Show(_) => {}
     }
     v
 }
@@ -1135,7 +1146,7 @@ pub fn answer<D: Doer + ?Sized>(doer: &mut D, request: Request) -> Vec<Reply> {
                     Some(id) => doer.song_links(id).map(|(artist, _)| artist),
                     None => Ok(None),
                 }),
-                Item::Playlist(_) | Item::Station(_) => Ok(None),
+                Item::Playlist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => Ok(None),
             };
             match found {
                 Ok(Some(id)) => vec![Reply::Outcome(Outcome::Open(format!("artist:{id}"))), done("", false)],
@@ -1352,7 +1363,7 @@ impl Doer for AppleDoer {
                 None => anyhow::bail!("this album is not on Apple Music"),
             },
             Item::Playlist(p) => c.playlist_tracks(p),
-            Item::Artist(_) | Item::Station(_) => Ok(Vec::new()),
+            Item::Artist(_) | Item::Station(_) | Item::Category(_) | Item::Show(_) => Ok(Vec::new()),
         })
     }
     fn credits(&mut self, song_id: &str) -> Result<Vec<Credit>, String> {

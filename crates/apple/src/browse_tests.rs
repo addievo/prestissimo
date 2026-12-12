@@ -33,6 +33,8 @@ fn tag(item: &Item) -> String {
         Item::Playlist(p) => format!("playlist:{}", p.catalog_id.as_deref().or(p.library_id.as_deref()).unwrap_or("-")),
         Item::Artist(a) => format!("artist:{}", a.catalog_id.as_deref().or(a.library_id.as_deref()).unwrap_or("-")),
         Item::Station(s) => format!("station:{}", s.id),
+        Item::Category(c) => format!("category:{}", c.id),
+        Item::Show(s) => format!("show:{}", s.id),
     }
 }
 
