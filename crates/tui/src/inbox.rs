@@ -18,6 +18,20 @@ pub enum Update {
     Lyrics { catalog_id: String, lines: Vec<LyricLine> },
     /// A status line message (sync progress, a background failure).
     Status(String),
+    /// A media key or the Windows media overlay (System Media Transport Controls).
+    MediaKey(MediaKey),
+    /// A remote-control request (from am-mcp over the control pipe); the answer goes to `reply`.
+    Control { request: am_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<am_protocol::control::ControlResponse> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKey {
+    PlayPause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
 }
 
 type WakeSlot = Arc<Mutex<Option<Waker>>>;

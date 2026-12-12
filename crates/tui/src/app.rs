@@ -279,6 +279,17 @@ enum ListRef {
 /// A Warm is not re-sent sooner than this (the engine takes a few seconds to come up).
 pub const WARM_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A library song as the control protocol carries it.
+pub fn song_info(s: &Song) -> am_protocol::control::SongInfo {
+    am_protocol::control::SongInfo {
+        catalog_id: s.catalog_id.clone(),
+        name: s.name.clone(),
+        artist: s.artist.clone(),
+        album: s.album.clone(),
+        duration_ms: s.duration_ms,
+    }
+}
+
 pub struct App<C, E> {
     catalog: C,
     engine: E,
@@ -444,6 +455,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 crate::inbox::Update::Lyrics { catalog_id, lines } => self.set_lyrics(catalog_id, lines),
                 crate::inbox::Update::Status(msg) => self.set_status(msg),
+                crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
+                crate::inbox::Update::Control { request, reply } => {
+                    let answer = self.handle_control(request);
+                    let _ = reply.send(answer);
+                }
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);
@@ -453,6 +469,35 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             self.lyrics_requested = wanted;
         }
+    }
+
+    /// What is playing, for remote control and the Windows media overlay.
+    pub fn now_playing(&self) -> Option<am_protocol::control::NowPlaying> {
+        let song = self.queue.current()?;
+        let state = match self.player.state {
+            PlayState::Playing => "playing",
+            PlayState::Paused => "paused",
+            PlayState::Loading => "loading",
+            PlayState::Stopped => "stopped",
+        };
+        Some(am_protocol::control::NowPlaying {
+            song: song_info(song),
+            state: state.into(),
+            position: self.player.shown,
+            duration: self.player.duration,
+            volume_percent: self.volume,
+        })
+    }
+
+    /// A media key or the Windows media overlay asked for this (MEDIA KEYS track fills it in).
+    pub fn handle_media_key(&mut self, key: crate::inbox::MediaKey) {
+        let _ = key;
+    }
+
+    /// Answers a remote-control request (MCP track fills it in).
+    pub fn handle_control(&mut self, request: am_protocol::control::ControlRequest) -> am_protocol::control::ControlResponse {
+        let _ = request;
+        am_protocol::control::ControlResponse::Error { message: "remote control is not implemented yet".into() }
     }
 
     /// Pins the shuffle order (tests).

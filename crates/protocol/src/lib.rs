@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod control;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {

@@ -1,0 +1,106 @@
+//! End to end through the real stack: the app's own logic (no terminal), the synced SQLite
+//! library, and the real `am-engine` process, at volume 0. Needs the Apple Music token, the
+//! network and an active audio output, so it runs only by hand:
+//!
+//!   .\build.ps1 build --release -p am-engine
+//!   .\build.ps1 test --release -p am-tui --test e2e_real_engine -- --ignored --nocapture
+//!
+//! Prints timings only (never lyrics or library contents beyond the queried word).
+
+use am_tui::app::PlayState;
+use am_tui::{App, ProcessEngine, Saved, View};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+fn press<C: am_tui::Catalog, E: am_tui::EngineLink>(app: &mut App<C, E>, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    app.prepare();
+}
+
+/// Runs the app's event handling until `done` holds or `limit` passes; returns the time taken.
+fn pump<C: am_tui::Catalog, E: am_tui::EngineLink>(
+    app: &mut App<C, E>,
+    limit: Duration,
+    mut done: impl FnMut(&App<C, E>) -> bool,
+) -> Option<Duration> {
+    let t = Instant::now();
+    while t.elapsed() < limit {
+        app.poll_engine();
+        app.run_deferred();
+        if done(app) {
+            return Some(t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+#[test]
+#[ignore = "real engine, network, token and audio output: run by hand"]
+fn launch_search_play_next_quit_with_the_real_engine() {
+    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/am-engine.exe");
+    assert!(engine_exe.exists(), "build am-engine first: {}", engine_exe.display());
+    std::env::set_var("AM_ENGINE", &engine_exe);
+    let library = am_library::open(&am_library::default_path()).expect("library");
+    let songs = library.song_count().expect("count");
+    assert!(songs > 0, "sync the library first");
+    // A query from the library itself: the first word of the first playable song's artist.
+    let first = library
+        .songs(am_library::SongSort::Name, 0, 500)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.catalog_id.is_some())
+        .expect("a playable song");
+    let query: String = first.artist.split_whitespace().next().unwrap_or("a").to_lowercase();
+
+    let launched = Instant::now();
+    let mut app = App::new(library, ProcessEngine::new().unwrap(), Saved { volume: 0.0, view: View::Search });
+    app.set_rows(30);
+    app.enable_auto_warm();
+    app.enable_highlight_prefetch();
+    let up = pump(&mut app, Duration::from_secs(30), |a| a.engine_alive()).expect("engine came up");
+    println!("engine up {} ms after launch ({songs} songs in the library)", up.as_millis());
+
+    // Search like a person: type, look at the results for a moment, Enter.
+    for c in query.chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert!(!app.search_results().is_empty(), "no results for {query:?}");
+    println!("search {query:?}: {} results", app.search_results().len());
+    let _ = pump(&mut app, Duration::from_millis(1500), |_| false); // reading the results
+    let t = Instant::now();
+    press(&mut app, KeyCode::Enter);
+    let first_play = pump(&mut app, Duration::from_secs(30), |a| a.player().state == PlayState::Playing || a.player().no_output);
+    assert!(
+        !app.player().no_output,
+        "no audio output is active (connect headphones or wake a monitor with speakers), so nothing can play"
+    );
+    let first_play = first_play.unwrap_or_else(|| panic!("the chosen song did not play; status: {:?}", app.status()));
+    let playing = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+    println!(
+        "Enter -> playing: {} ms (launch -> audio {} ms)",
+        first_play.as_millis(),
+        launched.elapsed().as_millis() - (t.elapsed().as_millis() - first_play.as_millis())
+    );
+
+    // Next track: the queue's next song was prefetched and pre-built while this one played.
+    let _ = pump(&mut app, Duration::from_secs(3), |_| false);
+    press(&mut app, KeyCode::Char('n'));
+    let next = pump(&mut app, Duration::from_secs(15), |a| {
+        a.player().state == PlayState::Playing && a.queue().current().and_then(|s| s.catalog_id.as_deref()) != Some(&playing)
+    })
+    .expect("the next song played");
+    println!("n -> next song playing: {} ms", next.as_millis());
+
+    // Pause and resume.
+    press(&mut app, KeyCode::Char(' '));
+    let paused = pump(&mut app, Duration::from_secs(5), |a| a.player().state == PlayState::Paused).expect("paused");
+    let _ = pump(&mut app, Duration::from_millis(500), |_| false);
+    press(&mut app, KeyCode::Char(' '));
+    let resumed = pump(&mut app, Duration::from_secs(5), |a| a.player().state == PlayState::Playing).expect("resumed");
+    println!("pause {} ms, resume {} ms", paused.as_millis(), resumed.as_millis());
+
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit());
+    println!("total {} ms", launched.elapsed().as_millis());
+}
