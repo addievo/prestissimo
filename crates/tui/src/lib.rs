@@ -9,8 +9,11 @@
 
 pub mod app;
 pub mod catalog;
+pub mod control;
 pub mod engine;
+pub mod headless;
 pub mod inbox;
+pub mod media_keys;
 pub mod queue;
 pub mod rng;
 pub mod state;
