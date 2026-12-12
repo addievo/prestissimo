@@ -1,6 +1,6 @@
 # Remote MCP: amtui from claude.ai (web and mobile)
 
-Status: design. Local clients (Claude Code, Codex, Claude Desktop) use `am-mcp` over stdio and
+Status: v1 contract fixed (below); being built. Local clients (Claude Code, Codex, Claude Desktop) use `am-mcp` over stdio and
 need none of this.
 
 ## The problem
@@ -45,6 +45,71 @@ stores nothing but OAuth grants (in its KV) and holds no music data.
   connector each time.
 - A relay run by the project: shared infrastructure, cost and a trust problem for an open source
   project. Rejected.
+
+## Wire contract (v1)
+
+The Worker (`relay/`) and the PC side (`am-relay`, crates/mcp) build against exactly this.
+
+### Secrets
+
+Two Worker secrets, generated on the PC by `am connect claude-web` and set with
+`wrangler secret put` (never printed except where noted):
+
+- `RELAY_SECRET`: 32 random bytes, base64url without padding. Authenticates the PC's WebSocket
+  and the admin endpoints. Stored on the PC in `%APPDATA%\amtui\relay.json` (owner-only).
+- `APPROVAL_CODE`: 16 characters from the Crockford base32 alphabet, shown to the user as four
+  groups of four (`ABCD-EFGH-JKMN-PQRS`); case, spaces and dashes are ignored when compared.
+  Entered on the consent page when an AI client connects. `am connect claude-web --code` shows it.
+
+### PC link: `GET /relay/connect` (WebSocket)
+
+- Header `Authorization: Bearer <RELAY_SECRET>`; anything else is 401 before the upgrade.
+- One link at a time: a new link replaces the old one, which is closed with code 4000.
+- Text frames, one JSON object each:
+  - Worker to PC: `{"type":"rpc","id":"<opaque string>","message":<JSON-RPC request or notification>}`
+  - PC to Worker: `{"type":"rpc_result","id":"<same id>","message":<JSON-RPC response>}`; for a
+    notification the PC sends nothing.
+  - Keepalive: the PC sends `{"type":"ping"}` every 30 s; the Worker answers `{"type":"pong"}`
+    (hibernation auto-response, so an idle link costs nothing).
+- The PC answers each `rpc` on its own (no session state): `initialize`, `notifications/initialized`,
+  `ping`, `tools/list` and `tools/call` exactly as `am-mcp` does over stdio, same tools, same
+  results. No lyrics.
+- The PC reconnects with backoff (1 s doubling to 60 s, with jitter) whenever the link drops.
+
+### AI client side: `POST /mcp` (MCP Streamable HTTP)
+
+- OAuth 2.1 bearer token (issued by the Worker's OAuth provider) required; otherwise 401 with
+  `WWW-Authenticate` pointing at the protected-resource metadata.
+- Body: one JSON-RPC message. A notification is forwarded and answered `202 Accepted` with no
+  body. A request is forwarded and the PC's response returned as `application/json`.
+- No PC linked: JSON-RPC error `-32002`, message "amtui is not running on your PC". The PC does
+  not answer within 15 s: `-32001`, "your PC did not answer in time".
+- `GET /mcp` is `405` (no server-initiated stream); `DELETE /mcp` is `405`.
+- Body limit 256 KB; larger is `413`.
+
+### OAuth
+
+`@cloudflare/workers-oauth-provider`: `/authorize`, `/token`, `/register` (dynamic client
+registration) and the `.well-known` metadata. `/authorize` shows which client asks, and a form
+for the approval code. A wrong code is refused; more than 5 wrong codes in 10 minutes locks the
+form for 10 minutes (state in the Durable Object). Access tokens live 1 hour, refresh tokens 30
+days.
+
+### Admin (Bearer `RELAY_SECRET`)
+
+- `GET /relay/status`: `{"linked": bool, "grants": number}`.
+- `POST /relay/revoke-all`: revokes every OAuth grant; `{"revoked": number}`.
+
+### Running the PC side
+
+`am-relay.exe` (no console window) keeps the link up. `am connect claude-web` deploys the Worker
+to the user's own Cloudflare account with Wrangler (after `wrangler login` in the browser), sets
+the two secrets, stores `relay.json`, starts `am-relay.exe` at sign-in through the
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, starts it now, and prints the connector
+URL (`https://<worker>/mcp`) and the approval code for claude.ai (Settings, Connectors, Add custom
+connector). `am connect claude-web --revoke` revokes every grant; `--remove` also stops am-relay
+and removes the Run entry (the Worker stays in the user's account; deleting it is
+`wrangler delete`).
 
 ## Order of work
 
