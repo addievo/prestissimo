@@ -51,8 +51,10 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 
 ## Setup
 
-Download the latest release from https://github.com/addievo/prestissimo/releases, unpack it and
-run its installer, or build it yourself (needs Rust: rustup with the MSVC toolchain):
+Download the four programs and `install.ps1` from the latest release
+(https://github.com/addievo/prestissimo/releases) into one folder and run
+`powershell -ExecutionPolicy Bypass -File .\install.ps1` there, or build it yourself (needs Rust:
+rustup with the MSVC toolchain):
 
 ```powershell
 git clone https://github.com/addievo/prestissimo; cd prestissimo
