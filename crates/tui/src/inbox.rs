@@ -30,6 +30,17 @@ pub enum Update {
     /// Songs Autoplay found to follow the queue when it runs out, seeded by the catalogue song
     /// `seed` (AUTOPLAY track). Empty when nothing could be found.
     AutoplaySongs { seed: String, songs: Vec<prestissimo_apple::Song> },
+    /// A page of shelves arrived (PARITY UI track): Home, New, Radio, Charts, an artist, an
+    /// album's extras, or a library list shown as a page. `key` names which ("home",
+    /// "artist:<id>", "library:artists"...); an error is a short message.
+    Page { key: String, page: Result<prestissimo_apple::browse::Page, String> },
+    /// More songs for the algorithmic station being played (PARITY UI track).
+    StationTracks { station_id: String, songs: Vec<prestissimo_apple::Song> },
+    /// An action from the actions menu finished (PARITY ACTIONS track): a status line message,
+    /// and whether the library changed (it is synced again).
+    ActionDone { message: String, library_changed: bool },
+    /// A song's rating, read for the actions menu or after rating it (PARITY ACTIONS track).
+    SongRating { song_id: String, rating: prestissimo_apple::browse::Rating },
     /// Apple's sign-in window closed (see [`crate::signin`]).
     SignInFinished(crate::signin::Finished),
     /// A media key or the Windows media overlay (System Media Transport Controls).

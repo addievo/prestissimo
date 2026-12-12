@@ -963,6 +963,40 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// Opens a page by its key ("home", "new", "radio", "charts", "artist:<catalogue id>",
+    /// "album:<catalogue id>", "library:recently-added", "library:artists",
+    /// "library:made-for-you"), pushing it on the navigation stack so Esc returns (PARITY UI
+    /// track fills it in; the ACTIONS track calls it for Go to Artist and Go to Album).
+    pub(crate) fn open_page(&mut self, key: &str) {
+        let _ = key;
+    }
+
+    /// Plays an algorithmic station endlessly, or says plainly that a live one cannot be played
+    /// (PARITY UI track fills it in; the ACTIONS track calls it for Create Station).
+    pub(crate) fn play_station(&mut self, station: prestissimo_apple::browse::Station) {
+        let _ = station;
+    }
+
+    /// A page of shelves arrived (PARITY UI track fills it in).
+    fn set_page(&mut self, key: String, page: Result<prestissimo_apple::browse::Page, String>) {
+        let _ = (key, page);
+    }
+
+    /// More songs for the playing station arrived (PARITY UI track fills it in).
+    fn set_station_tracks(&mut self, station_id: String, songs: Vec<Song>) {
+        let _ = (station_id, songs);
+    }
+
+    /// An action finished (PARITY ACTIONS track fills it in).
+    fn action_done(&mut self, message: String, library_changed: bool) {
+        let _ = (message, library_changed);
+    }
+
+    /// A song's rating arrived (PARITY ACTIONS track fills it in).
+    fn set_song_rating(&mut self, song_id: String, rating: prestissimo_apple::browse::Rating) {
+        let _ = (song_id, rating);
+    }
+
     /// Apple's sign-in window closed: signed in, the song that stopped for it plays on.
     fn sign_in_finished(&mut self, finished: crate::signin::Finished) {
         use crate::signin::Finished;
@@ -1083,6 +1117,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::CatalogAlbums { query, albums } => self.set_catalog_albums(query, albums),
                 crate::inbox::Update::CatalogAlbumTracks { album_id, songs } => self.set_catalog_album_tracks(album_id, songs),
                 crate::inbox::Update::AutoplaySongs { seed, songs } => self.set_autoplay_songs(seed, songs),
+                crate::inbox::Update::Page { key, page } => self.set_page(key, page),
+                crate::inbox::Update::StationTracks { station_id, songs } => self.set_station_tracks(station_id, songs),
+                crate::inbox::Update::ActionDone { message, library_changed } => self.action_done(message, library_changed),
+                crate::inbox::Update::SongRating { song_id, rating } => self.set_song_rating(song_id, rating),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);

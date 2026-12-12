@@ -4,6 +4,7 @@
 
 mod api;
 mod artists;
+pub mod browse;
 mod client;
 pub mod models;
 mod pages;
