@@ -146,6 +146,13 @@ pub enum TrackEvent {
     Error(String),
 }
 
+/// Whether a track error is Windows reporting that the protected pipeline reached decryption
+/// without a license (0x8004B896). For the seed warm-up, which has no license by design, that is
+/// the expected end: Windows' protected path is set up by then, which is all the warm-up is for.
+pub fn is_no_license(message: &str) -> bool {
+    message.contains("0x8004B896")
+}
+
 /// Called (from a Media Foundation thread) whenever a track has engine events to poll.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -549,4 +556,17 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
         license_ms: 0,
         bytes_ms: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_license;
+
+    #[test]
+    fn the_seed_warm_ups_expected_end_is_told_apart_from_real_failures() {
+        // As the engine logs them.
+        assert!(is_no_license(r#"media engine error code 3 (Err(Error { code: HRESULT(0x8004B896), message: "" }))"#));
+        assert!(!is_no_license(r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#));
+        assert!(!is_no_license("media engine error unknown"));
+    }
 }

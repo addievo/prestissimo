@@ -21,7 +21,7 @@ use crate::apple::Client;
 use crate::drm::Drm;
 use crate::meter;
 use crate::outbox::Outbox;
-use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
+use crate::player::{is_no_license, load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
 use am_protocol::{decode, Command, Event};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -166,6 +166,8 @@ pub fn serve() -> Result<()> {
     // Warm-up: the song being warmed (and when it was asked for), its silent pipeline, and
     // whether this process is warm already.
     let mut warm = false;
+    // A Warm the app asked for while the seed warm-up ran: answered when the seed is done.
+    let mut warm_asked: Option<String> = None;
 
     loop {
         // Sleep until a message, the next position report, a device re-check or the idle exit.
@@ -323,6 +325,8 @@ pub fn serve() -> Result<()> {
                     Command::Warm { catalog_id } => {
                         if warm {
                             out.emit(Event::Warmed { catalog_id, ms: 0 });
+                        } else if warming.as_ref().is_some_and(|(id, _)| id == "seed") {
+                            warm_asked = Some(catalog_id);
                         } else if warming.is_none() && track.is_none() && pending.is_none() {
                             if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
                                 inflight.insert(catalog_id.clone());
@@ -383,15 +387,40 @@ pub fn serve() -> Result<()> {
         if let Some(w) = warm_track.as_mut() {
             for e in w.poll() {
                 match e {
+                    // The seed (no license by design) reaches PLAYING and then stops at
+                    // decryption with 0x8004B896: either way the protected path is set up, and a
+                    // Warm the app asked for meanwhile is answered under its own song.
                     TrackEvent::Playing { .. } => {
-                        warm = true;
-                        if let Some((id, asked)) = warming.take() {
-                            out.emit(Event::Warmed { catalog_id: id, ms: asked.elapsed().as_millis() as u64 });
+                        if !warm {
+                            warm = true;
+                            if let Some((id, asked)) = warming.take() {
+                                let ms = asked.elapsed().as_millis() as u64;
+                                if id == "seed" {
+                                    eprintln!("seed warm-up done in {ms} ms");
+                                    if let Some(app_id) = warm_asked.take() {
+                                        out.emit(Event::Warmed { catalog_id: app_id, ms });
+                                    }
+                                } else {
+                                    out.emit(Event::Warmed { catalog_id: id, ms });
+                                }
+                            }
                         }
+                    }
+                    TrackEvent::Error(m) if w.catalog_id == "seed" && is_no_license(&m) => {
+                        if !warm {
+                            warm = true;
+                            let ms = warming.take().map_or(0, |(_, at)| at.elapsed().as_millis() as u64);
+                            eprintln!("seed warm-up done in {ms} ms");
+                            if let Some(app_id) = warm_asked.take() {
+                                out.emit(Event::Warmed { catalog_id: app_id, ms });
+                            }
+                        }
+                        warming = None;
                     }
                     TrackEvent::Error(m) => {
                         eprintln!("warm-up failed: {m}");
                         warming = None;
+                        warm_asked = None;
                     }
                     _ => {}
                 }

@@ -89,7 +89,14 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     let next = pump(&mut app, Duration::from_secs(15), |a| {
         a.player().state == PlayState::Playing && a.queue().current().and_then(|s| s.catalog_id.as_deref()) != Some(&playing)
     })
-    .expect("the next song played");
+    .unwrap_or_else(|| {
+        panic!(
+            "the next song did not play: state {:?}, current is the first song: {}, status {:?}",
+            app.player().state,
+            app.queue().current().and_then(|s| s.catalog_id.as_deref()) == Some(&playing),
+            app.status()
+        )
+    });
     println!("n -> next song playing: {} ms", next.as_millis());
 
     // Pause and resume.

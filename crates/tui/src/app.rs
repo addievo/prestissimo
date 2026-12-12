@@ -928,7 +928,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match key.code {
             KeyCode::Char('/') => self.focus_search(),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => self.back(),
-            KeyCode::Enter => self.activate(),
+            KeyCode::Enter => {
+                // Enter that plays from the search box also leaves it, like a launcher: the next
+                // keys (Space, n, p) control playback at once, and `/` returns to the query.
+                let plays_from_box = self.search_focused()
+                    && self.search_results().get(self.search.cursor.selected).is_some_and(|s| s.catalog_id.is_some());
+                self.activate();
+                if plays_from_box {
+                    self.search.focused = false;
+                }
+            }
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char('n') => self.next(),
             KeyCode::Char('p') => self.previous(),
@@ -1958,6 +1967,32 @@ mod tests {
         assert_eq!(b.search_query(), "song 02");
         assert_eq!(cur(&b), "c2", "never a result of the previous query");
         assert_eq!(sent(&mut b)[0], play("c2"));
+    }
+
+    #[test]
+    fn enter_that_plays_from_the_search_box_leaves_it_so_playback_keys_work_at_once() {
+        let mut a = app(30);
+        typed(&mut a, "song");
+        assert!(a.search_focused());
+        key(&mut a, KeyCode::Enter);
+        assert!(!a.search_focused(), "playing a result leaves the box");
+        let first = a.queue().current().and_then(|s| s.catalog_id.clone());
+        assert!(first.is_some());
+        let _ = sent(&mut a);
+        // n is the next song now, not a letter for the query.
+        key(&mut a, KeyCode::Char('n'));
+        assert_eq!(a.search_query(), "song");
+        assert_ne!(a.queue().current().and_then(|s| s.catalog_id.clone()), first);
+        assert!(sent(&mut a).iter().any(|c| matches!(c, Command::Play { .. })));
+        // `/` goes back to the query as it was.
+        key(&mut a, KeyCode::Char('/'));
+        assert!(a.search_focused());
+        assert_eq!(a.search_query(), "song");
+        // Enter with no results stays in the box (nothing played).
+        typed(&mut a, " zzqx");
+        assert!(a.search_results().is_empty());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.search_focused(), "nothing played: still typing");
     }
 
     #[test]
