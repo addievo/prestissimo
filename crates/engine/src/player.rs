@@ -20,6 +20,19 @@ use windows::Win32::Media::MediaFoundation::*;
 
 /// Segments per range request once playback has started (~1.2 MB, ~30 s of audio).
 const SEGMENTS_PER_FETCH: usize = 3;
+/// A seek further than this re-fills the source from the target segment instead of letting the
+/// protected decoder chew through (and discard) every sample in between (measured: 1.2 s for a
+/// 4-minute jump that way).
+const SEEK_REFILL_OVER: f64 = 20.0;
+
+/// A track's downloaded segment bytes (kept so a far seek can re-parse from its target) and the
+/// next segment whose samples go into the source. The streamer and seeks share it under one
+/// lock, so their pushes never interleave out of order.
+struct Store {
+    init: Vec<u8>,
+    segs: Vec<Option<Arc<Vec<u8>>>>,
+    next_push: usize,
+}
 
 /// `AM_TRACE=1`: millisecond-stamped diagnostics on stderr (events, fetches, source queue).
 pub fn tracing() -> bool {
@@ -145,6 +158,9 @@ pub struct Track {
     _license: License,
     pub(crate) _feed: protected_source::Feed,
     _streamer: JoinHandle<Result<()>>,
+    store: Arc<std::sync::Mutex<Store>>,
+    playlist: MediaPlaylist,
+    track_id: u32,
     started_audio: bool,
     playing: bool,
 }
@@ -220,28 +236,48 @@ impl Track {
         }
         trace!("{} engine created ({}); queue: {}", p.catalog_id, if autoplay { "playing" } else { "preloading paused" }, feed.describe());
 
-        // The rest of the file, from the segment after the first one we have.
+        // The rest of the file, from the segment after the first one we have. Bytes are kept per
+        // segment for far seeks; samples go into the source while the feed is at this segment.
+        let mut segs = vec![None; p.playlist.segments.len()];
+        segs[p.start_segment] = Some(Arc::new(p.first.clone()));
+        let store = Arc::new(std::sync::Mutex::new(Store { init: p.init.clone(), segs, next_push: p.start_segment + 1 }));
         let streamer = {
-            let (client, feed, pl) = (client.clone(), feed.clone(), p.playlist.clone());
+            let (client, feed, pl, store) = (client.clone(), feed.clone(), p.playlist.clone(), store.clone());
             let (track_id, mut i) = (track.id, p.start_segment + 1);
             std::thread::spawn(move || -> Result<()> {
+                if i >= pl.segments.len() {
+                    feed.end(0);
+                }
                 while i < pl.segments.len() {
                     let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
                     trace!("fetch segments {i}..={last} begins");
                     let bytes = client.get_range(&pl.file, pl.segments[i].offset, pl.end_of(last) - 1)?;
+                    let outs = reader.push(&bytes); // the streamer's reader keeps its sequential state
+                    let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                    for j in i..=last {
+                        let from = (pl.segments[j].offset - pl.segments[i].offset) as usize;
+                        let to = (from + pl.segments[j].len as usize).min(bytes.len());
+                        st.segs[j] = Some(Arc::new(bytes[from.min(to)..to].to_vec()));
+                    }
                     let mut n = 0;
-                    for o in reader.push(&bytes) {
-                        if let Output::Sample(id, s) = o {
-                            if id == track_id {
-                                feed.push(0, s);
-                                n += 1;
+                    if st.next_push == i {
+                        for o in outs {
+                            if let Output::Sample(id, s) = o {
+                                if id == track_id {
+                                    feed.push(0, s);
+                                    n += 1;
+                                }
                             }
                         }
+                        st.next_push = last + 1;
+                        if st.next_push == pl.segments.len() {
+                            feed.end(0);
+                        }
                     }
+                    drop(st);
                     trace!("fetch segments {i}..={last} done: {} KB, {n} samples pushed", bytes.len() / 1024);
                     i = last + 1;
                 }
-                feed.end(0);
                 Ok(())
             })
         };
@@ -254,6 +290,9 @@ impl Track {
             _license: p.license,
             _feed: feed,
             _streamer: streamer,
+            store,
+            playlist: p.playlist.clone(),
+            track_id: track.id,
             started_audio: false,
             playing: autoplay,
         })
@@ -317,10 +356,56 @@ impl Track {
         Ok(unsafe { self.engine.SetVolume(volume.clamp(0.0, 1.0)) }?)
     }
 
-    /// Seeks within what is buffered; the caller restarts the track for a jump past it.
+    /// Seeks to `position` seconds. A far seek (over [`SEEK_REFILL_OVER`]) whose target segment
+    /// is downloaded re-fills the source from that segment, so the decoder starts right at the
+    /// target instead of decoding and discarding everything in between.
     pub fn seek(&self, position: f64) -> Result<()> {
+        let target = position.clamp(0.0, self.duration.max(0.0));
+        if (target - self.position()).abs() > SEEK_REFILL_OVER {
+            self.refill_from(target);
+        }
         // SAFETY: plain call on our engine.
-        Ok(unsafe { self.engine.SetCurrentTime(position.max(0.0)) }?)
+        Ok(unsafe { self.engine.SetCurrentTime(target) }?)
+    }
+
+    /// Replaces the source's queue with the samples from `target` on (from stored segment bytes,
+    /// re-parsed after the init segment). Does nothing when the target segment is not downloaded
+    /// yet: the seek then works the slow way.
+    fn refill_from(&self, target: f64) {
+        let started = Instant::now();
+        let k = self.playlist.segment_at(target);
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if st.segs.get(k).is_none_or(|s| s.is_none()) {
+            return;
+        }
+        let cutoff = (target * 10_000_000.0) as i64;
+        let mut reader = SampleReader::new();
+        let _ = reader.push(&st.init);
+        self._feed.flush();
+        let (mut j, mut n) = (k, 0usize);
+        while let Some(Some(bytes)) = st.segs.get(j) {
+            for o in reader.push(bytes) {
+                if let Output::Sample(id, s) = o {
+                    // Audio samples are all independently decodable: drop the ones that end
+                    // before the target.
+                    if id == self.track_id && s.time + s.duration > cutoff {
+                        self._feed.push(0, s);
+                        n += 1;
+                    }
+                }
+            }
+            j += 1;
+        }
+        st.next_push = j;
+        if j == st.segs.len() {
+            self._feed.end(0);
+        }
+        trace!(
+            "{} far seek to {target:.1} s: refilled from segment {k} ({n} samples, {} segments) in {} ms",
+            self.catalog_id,
+            j - k,
+            started.elapsed().as_millis()
+        );
     }
 }
 
