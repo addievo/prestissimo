@@ -52,18 +52,26 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 3. Build: `.\build.ps1 build --release` (caps the build at 6 threads, below-normal priority).
 4. Run `target\release\am.exe`. The first launch syncs your library in the background.
 
-An audio output must be active (Windows renders protected audio only to a real endpoint).
+An audio output must be active (Windows renders protected audio only to a real endpoint). The
+very first song after installing or updating takes a few seconds longer: Windows checks a new
+engine binary the first time it plays protected audio.
 
 ## Keys
 
-`/` search, `Enter` play, `Space` pause, `n` / `p` next and previous, `Left` / `Right` seek 5 s,
-`+` / `-` volume, `a` add to queue, `A` play next, `s` shuffle, `r` repeat, `l` lyrics,
-`1` to `5` views, `q` quit.
+`/` search, `Enter` play (from the search box it also leaves the box), `Space` pause, `n` / `p`
+next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
+`s` shuffle, `r` repeat, `l` lyrics, `1` to `5` views, `q` quit.
+
+The keyboard's media keys, headset buttons and the Windows media overlay work too, also while a
+game has focus.
 
 ## AI clients (MCP)
 
-`am-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop control the player. See
-crates/mcp/README.md.
+`am-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop play, search and queue music:
+"play something from my Chill playlist", "what's playing?", "skip this". If the player is not
+open, it starts one without a window. Measured: handshake 3 ms, library search 3 ms, next song
+42 ms. Lyrics are never exposed to AI clients. Setup: crates/mcp/README.md. Access from claude.ai
+(web and mobile) is designed in docs/remote-mcp.md.
 
 ## Development
 
