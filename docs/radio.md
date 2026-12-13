@@ -58,8 +58,15 @@ the live playlist read again as it went. Two faults stood in the way, both now f
   for ever without an error. The header's key id now stands in for an all-zero one
   (`drm::playready_kid`, `StreamSpec::default_key_id`).
 
-Episodes wait on their first listen after the second fix. To check, with speakers or
-headphones on: `prestissimo-engine play <episode ra. id> --seconds 40`.
+Episodes were heard after the second fix, with the engine driven as the app drives it (warm-up
+at launch, then Play): three plays in a row each started in about 2 s and ran in real time, then
+Apple Music 1 (3.9 s) and a song (1.0 s) on the same engine.
+
+Known: in a cold engine process with no warm-up (`prestissimo-engine play <episode id>` run on
+its own), an episode sometimes never starts: Windows' protected pipeline does not start the
+source, with no error. The live station and songs start there after Windows' usual one-time
+wait. The app always warms its engine at launch, so it does not meet this; with the warm-up
+turned off in Settings an episode played first could.
 
 The live check list:
 
