@@ -788,6 +788,16 @@ pub(crate) fn read_traf<'a>(
         }
         Some(())
     };
+    // A constant IV (cbcs) is every sample's IV whatever auxiliary information follows: a stream
+    // may carry an empty `senc` (Apple's live radio does), which gives no sample an IV of its own.
+    if iv_size == 0 {
+        if let Some(c) = &track.constant_iv {
+            let n = c.len().min(16);
+            for s in samples.iter_mut() {
+                s.iv[..n].copy_from_slice(&c[..n]);
+            }
+        }
+    }
     if let Some(&(ss, _, _, sh)) = senc {
         let sflags = be32(b, ss + sh)? & 0xff_ffff;
         let count = be32(b, ss + sh + 4)? as usize;
@@ -828,12 +838,6 @@ pub(crate) fn read_traf<'a>(
             let mut r = q;
             read_entry(b, &mut r, size > iv_size, s)?;
             q += size;
-        }
-    } else if track.protected && track.constant_iv.is_some() {
-        // (cbcs with a constant IV and whole samples encrypted: no auxiliary information)
-        for s in samples.iter_mut() {
-            let mut q = 0;
-            read_entry(b, &mut q, false, s)?;
         }
     }
     Some(Traf {
@@ -1090,6 +1094,26 @@ mod tests {
     fn mdat_of(b: &[u8]) -> Vec<u8> {
         let moof = u32::from_be_bytes(b[0..4].try_into().unwrap()) as usize;
         b[moof + 8..].to_vec()
+    }
+
+    #[test]
+    fn a_constant_iv_reaches_every_sample_even_past_an_empty_senc() {
+        let civ: [u8; 16] = [0x0d, 0x8b, 0x0a, 0x99, 0x81, 0x2d, 0xc8, 0xc5, 0x4e, 0x9b, 0x4c, 0x9e, 0x9c, 0xc0, 0x28, 0xca];
+        let track = Track { scheme: Scheme::Cbcs, protected: true, kid: KID, iv_size: 0, constant_iv: Some(civ.to_vec()), crypt: 0, skip: 0 };
+        let lookup = |_: u32| (Some(&track), None);
+        let tfhd = full(b"tfhd", 0, 0x2_0000, &1u32.to_be_bytes());
+        let trun = full(b"trun", 0, 0x201, &[2u32, 0, 5, 20].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>());
+        // With an empty senc (no entries), as Apple's live radio sends, and with none at all.
+        for senc in [Some(full(b"senc", 0, 0, &0u32.to_be_bytes())), None] {
+            let body = [tfhd.clone(), trun.clone(), senc.unwrap_or_default()].concat();
+            let traf = bx(b"traf", &body);
+            let t = read_traf(&traf, 8, traf.len(), None, &lookup).expect("the fragment reads");
+            assert_eq!(t.samples.len(), 2);
+            for s in &t.samples {
+                assert_eq!(s.iv, civ, "every sample decrypts from the constant IV");
+                assert!(s.subsamples.is_empty());
+            }
+        }
     }
 
     #[test]

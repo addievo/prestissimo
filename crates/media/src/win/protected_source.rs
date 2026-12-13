@@ -29,7 +29,7 @@ pub fn key_guid(id: &[u8; 16]) -> GUID {
     }
 }
 
-fn mf_sample(s: &Sample) -> Result<IMFSample> {
+fn mf_sample(s: &Sample, default_key_id: Option<[u8; 16]>) -> Result<IMFSample> {
     // SAFETY: Media Foundation object creation and attribute calls on live objects; the buffer is
     // locked for exactly the copy and its length set within its capacity.
     unsafe {
@@ -49,6 +49,20 @@ fn mf_sample(s: &Sample) -> Result<IMFSample> {
         buffer.SetCurrentLength(n as u32)?;
         sample.AddBuffer(&buffer)?;
         if let Some(e) = &s.encryption {
+            if super::playready_service::tracing() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    eprintln!(
+                        "[media] first encrypted sample: {}, pattern {:?}, iv {} bytes (low half zero: {}), {} subsamples, {} bytes",
+                        if e.cbc { "cbcs" } else { "cenc" },
+                        e.crypt_skip,
+                        e.iv.len(),
+                        e.iv.len() == 16 && e.iv[8..].iter().all(|b| *b == 0),
+                        e.subsamples.len(),
+                        s.data.len()
+                    )
+                });
+            }
             let scheme = if e.cbc {
                 MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC
             } else {
@@ -64,10 +78,15 @@ fn mf_sample(s: &Sample) -> Result<IMFSample> {
                 &MFSampleExtension_Encryption_ProtectionScheme,
                 scheme.0 as u32,
             )?;
-            sample.SetGUID(&MFSampleExtension_Content_KeyID, &key_guid(&e.key_id))?;
-            // A 16-byte IV whose low half is zero goes as 8 bytes, which hardware that cannot take
-            // 16-byte counters needs.
-            let iv = if e.iv.len() == 16 && e.iv[8..].iter().all(|b| *b == 0) {
+            let kid = match default_key_id {
+                Some(d) if e.key_id == [0; 16] => d,
+                _ => e.key_id,
+            };
+            sample.SetGUID(&MFSampleExtension_Content_KeyID, &key_guid(&kid))?;
+            // A 16-byte counter (cenc) whose low half is zero goes as 8 bytes, which hardware that
+            // cannot take 16-byte counters needs. A CBC IV (cbcs) is always the whole 16 bytes:
+            // cut short, every sample's first block decrypts to garbage.
+            let iv = if !e.cbc && e.iv.len() == 16 && e.iv[8..].iter().all(|b| *b == 0) {
                 &e.iv[..8]
             } else {
                 &e.iv[..]
@@ -147,6 +166,8 @@ struct Shared {
     queue: IMFMediaEventQueue,
     state: Arc<Mutex<StreamState>>,
     presentation: Arc<Presentation>,
+    /// See [`StreamSpec::default_key_id`].
+    default_key_id: Option<[u8; 16]>,
 }
 
 /// What the streams share with their source: the source's event queue, for the end of the
@@ -193,7 +214,7 @@ impl Shared {
                 st.last_time = s.time;
                 st.keys += s.key as u64;
                 st.encrypted += s.encryption.is_some() as u64;
-                match mf_sample(&s) {
+                match mf_sample(&s, self.default_key_id) {
                     Ok(sample) => {
                         // SAFETY: attribute and queue calls on live objects.
                         unsafe {
@@ -608,6 +629,9 @@ pub fn aac_media_type(config: &[u8], rate: u32, channels: u16) -> Result<IMFMedi
 pub struct StreamSpec {
     pub media_type: IMFMediaType,
     pub protected: bool,
+    /// The key id for samples whose own is all zero: a stream whose `tenc` names no key (Apple's
+    /// radio episodes) carries the real one only in its PlayReady header.
+    pub default_key_id: Option<[u8; 16]>,
 }
 
 /// The handle the player feeds samples through.
@@ -706,7 +730,7 @@ pub fn create(specs: Vec<StreamSpec>, trust: Arc<Trust>) -> Result<(IMFMediaSour
         let mut streams = Vec::new();
         let mut states = Vec::new();
         let mut shareds = Vec::new();
-        for sd in descriptors.into_iter().flatten() {
+        for (sd, spec) in descriptors.into_iter().flatten().zip(&specs) {
             let state = Arc::new(Mutex::new(StreamState {
                 samples: VecDeque::new(),
                 tokens: VecDeque::new(),
@@ -725,6 +749,7 @@ pub fn create(specs: Vec<StreamSpec>, trust: Arc<Trust>) -> Result<(IMFMediaSour
                 queue: MFCreateEventQueue()?,
                 state: state.clone(),
                 presentation: presentation.clone(),
+                default_key_id: spec.default_key_id,
             });
             let stream: IMFMediaStream = Stream {
                 queue: shared.queue.clone(),
@@ -841,6 +866,7 @@ mod tests {
         // SAFETY: event queue creation and reads on live queues.
         unsafe {
             let shared = Shared {
+                default_key_id: None,
                 queue: MFCreateEventQueue().unwrap(),
                 state: Arc::new(Mutex::new(state(true))),
                 presentation: Arc::new(Presentation {

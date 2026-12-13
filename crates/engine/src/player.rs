@@ -405,7 +405,8 @@ impl Track {
         };
         let mut first_until = None;
         let trust = Arc::new(protected_source::Trust::new(drm.cdm.clone()));
-        let spec = protected_source::StreamSpec { media_type, protected: track.encryption.is_some() };
+        let default_key_id = (p.playlist.key_id != [0; 16]).then_some(p.playlist.key_id);
+        let spec = protected_source::StreamSpec { media_type, protected: track.encryption.is_some(), default_key_id };
         let (source, feed) = protected_source::create(vec![spec], trust).context("protected source")?;
         let mut first_n = 0;
         for o in outs {

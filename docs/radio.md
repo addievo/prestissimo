@@ -44,11 +44,22 @@ run by hand; nothing is sent). The protected media source passes `cbcs` samples 
 Foundation as `MF_SAMPLE_ENCRYPTION_PROTECTION_SCHEME_AES_CBC`. So radio is built: the engine
 plays `ra.` ids through `crates/engine/src/radio.rs`.
 
-Not yet seen working, because this PC has no audio output: Apple's radio key server answering
-our challenge with a license Windows takes, and Windows decrypting and rendering `cbcs` AAC.
-To check, with speakers or headphones on: `prestissimo-engine play ra.978194965 --seconds 30`
-(Apple Music 1) and an episode id from Radio, or Enter on them in the app. Until then the
-parity rows for live stations and episodes stay todo.
+Seen working on 2026-12-13 for live radio: Apple's radio key server licenses our PlayReady
+challenge, and Windows decrypts and renders `cbcs` AAC. Apple Music 1 played in real time, with
+the live playlist read again as it went. Two faults stood in the way, both now fixed and tested:
+
+- Apple's segments carry an empty `senc` (no entries). The reader took that as the samples'
+  auxiliary information and never applied the `tenc` constant IV, so every sample went to Windows
+  with an all-zero IV: decryption gave garbage, the decoder dropped every frame, the pipeline
+  drained the queue at once and the clock never moved. The constant IV now goes to every sample
+  first (`cenc::read_traf`), and a CBC IV is always passed whole (16 bytes).
+- An episode's `tenc` names no key (an all-zero key id); the real one is only in the PlayReady
+  header. Samples asked Windows for key zero, which no license holds, and the pipeline waited
+  for ever without an error. The header's key id now stands in for an all-zero one
+  (`drm::playready_kid`, `StreamSpec::default_key_id`).
+
+Episodes wait on their first listen after the second fix. To check, with speakers or
+headphones on: `prestissimo-engine play <episode ra. id> --seconds 40`.
 
 The live check list:
 

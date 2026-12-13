@@ -7,6 +7,7 @@
 //!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
+use prestissimo_tui::app::search::Section;
 use prestissimo_tui::app::{CatalogState, PlayState};
 use prestissimo_tui::{App, ProcessEngine, Saved, View};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -166,10 +167,15 @@ fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
     );
     let _ = typed;
 
-    // Down through the library results onto the first Apple Music song, rest a moment, Enter.
-    for _ in 0..library_hits {
+    // Down past Top Results and the library's sections onto Apple Music's first song, rest a
+    // moment, Enter.
+    for _ in 0..500 {
+        if app.search_cursor_section() == Some(Section::CatalogSongs) {
+            break;
+        }
         press(&mut app, KeyCode::Down);
     }
+    assert_eq!(app.search_cursor_section(), Some(Section::CatalogSongs), "the cursor reaches Apple Music's songs");
     let _ = pump(&mut app, Duration::from_millis(1500), |_| false);
     let t = Instant::now();
     press(&mut app, KeyCode::Enter);

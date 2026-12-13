@@ -119,6 +119,44 @@ fn soap_challenge(message: &[u8]) -> Result<String> {
     }
 }
 
+/// The (first) key id a PlayReady Object's header names, as a CENC key id: the GUID's first
+/// three fields swapped back. Reads both `<KID>id</KID>` (v4.0) and `<KID ... VALUE="id">` (v4.1
+/// on). None when there is no header or no key id in it.
+pub fn playready_kid(object: &[u8]) -> Option<[u8; 16]> {
+    let records = u16::from_le_bytes(object.get(4..6)?.try_into().ok()?) as usize;
+    let mut at = 6;
+    for _ in 0..records {
+        let kind = u16::from_le_bytes(object.get(at..at + 2)?.try_into().ok()?);
+        let len = u16::from_le_bytes(object.get(at + 2..at + 4)?.try_into().ok()?) as usize;
+        let body = object.get(at + 4..at + 4 + len)?;
+        at += 4 + len;
+        if kind != 1 {
+            continue;
+        }
+        let units: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let xml = String::from_utf16_lossy(&units);
+        // `<KID>` or `<KID ...>`, not the `<KIDS>` list around them.
+        let tag = [xml.find("<KID>"), xml.find("<KID ")].into_iter().flatten().min()?;
+        let rest = &xml[tag..];
+        let value = match rest.find("VALUE=\"") {
+            Some(v) if v < rest.find('>').unwrap_or(usize::MAX) => {
+                let from = &rest[v + 7..];
+                &from[..from.find('"')?]
+            }
+            _ => {
+                let from = &rest[rest.find('>')? + 1..];
+                &from[..from.find('<')?]
+            }
+        };
+        let mut g: [u8; 16] = B64.decode(value.trim()).ok()?.try_into().ok()?;
+        g[0..4].reverse();
+        g[4..6].reverse();
+        g[6..8].reverse();
+        return Some(g);
+    }
+    None
+}
+
 /// A PlayReady Object (WRMHEADER v4.0, AES-CTR) for a CENC key id. PlayReady stores the key id
 /// as a little-endian GUID, so its first three fields are byte-swapped.
 pub fn playready_object(kid: &[u8; 16]) -> Vec<u8> {
@@ -192,6 +230,15 @@ mod tests {
         out.extend_from_slice(&(rec.len() as u16).to_le_bytes());
         out.extend_from_slice(&rec);
         out
+    }
+
+    #[test]
+    fn the_key_id_reads_back_out_of_both_header_versions() {
+        let kid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
+        assert_eq!(playready_kid(&playready_object(&kid)), Some(kid));
+        assert_eq!(playready_kid(&header_v43(&kid, "AESCBC")), Some(kid));
+        assert_eq!(playready_kid(&[]), None);
+        assert_eq!(playready_kid(&[10, 0, 0, 0, 1, 0, 1, 0, 0, 0]), None);
     }
 
     /// Whether Windows' PlayReady, opened as the engine opens it (software security), builds a

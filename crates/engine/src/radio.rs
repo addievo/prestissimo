@@ -422,6 +422,8 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
     let (init, first, bytes_ms) = bytes.join().map_err(|_| anyhow!("first-bytes thread panicked"))??;
     let mut playlist = media_playlist(&pl, &init_part);
     playlist.key_uri = key.uri.clone();
+    // Episodes' init segments name no key (an all-zero key id): the header names the real one.
+    playlist.key_id = crate::drm::playready_kid(&key.object).unwrap_or([0; 16]);
     Ok(Prepared {
         catalog_id: id.to_string(),
         playlist,

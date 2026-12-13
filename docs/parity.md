@@ -57,7 +57,7 @@ checklist Prestissimo is built against. Status: **have**,
 | Daily Top 100, city charts | have (the Charts page, opened from New) |
 | Only on Apple Music, DJ mixes | have (as New's editorial shelves) |
 | Charts, genres, decades, moods and activities | have (Charts from New: top songs, albums and playlists; genre and mood shelves as the editorial page sends them) |
-| Live radio and new radio episodes shelves | todo (built and tested without sound: the shelves show, Enter plays a live station live or an episode, as on Radio; awaiting the first live check, see Radio) |
+| Live radio and new radio episodes shelves | have for live radio (heard); episodes wait on their first live check, see Radio |
 | New music videos, interviews | n/a (video) |
 
 ## Radio
@@ -65,8 +65,8 @@ checklist Prestissimo is built against. Status: **have**,
 | Feature | Status |
 |---|---|
 | Algorithmic stations (personal, discovery, artist and mood stations) | have (they play on endlessly: more songs are fetched before the queue runs out, Autoplay waits, the now-playing bar names the station; the queue becomes the station's songs when the first ones arrive, and what plays meanwhile plays on) |
-| Live Apple Music stations (Apple Music 1, Hits, Country, Chill and others) | todo (built and tested without sound: Enter plays it live, the queue becomes the broadcast, the now-playing bar says LIVE, the arrows do not seek, Space stops it and Space again joins it live; awaiting the first live check, `prestissimo-engine play ra.978194965 --seconds 30`: Apple's radio key server has never been sent our license request, see below) |
-| Radio show episodes | todo (built and tested without sound: Enter plays an episode like a song, seekable, the episodes after it on its shelf following; `a`, `A` and the `.` menu queue one; a radio show, on Radio or an artist page, opens its page of episodes; awaiting the first live check with an episode id from Radio) |
+| Live Apple Music stations (Apple Music 1, Hits, Country, Chill and others) | have (heard 2026-12-13: Apple's radio key server licenses our PlayReady request, the stream plays live in real time and the playlist refreshes as it goes; the now-playing bar says LIVE, Space stops it and Space again joins it live) |
+| Radio show episodes | todo (built, and the two faults that stopped it are fixed; awaiting the first listen: Enter plays an episode like a song, seekable, the episodes after it on its shelf following; `a`, `A` and the `.` menu queue one; a radio show, on Radio or an artist page, opens its page of episodes; awaiting the first live check with an episode id from Radio) |
 | Local and international broadcasters | todo (needs a second playback path in the engine: Apple answers a TuneIn `.pls` of TuneIn's own advert prerolls and then the broadcaster's plain AAC or MP3 over HTTP (Shoutcast, ICY metadata), no DRM, which the engine's PlayReady path does not take; the prerolls need handling too. Listed on Radio; Enter says they cannot be played yet) |
 
 Live stations and episodes are not songs: `webPlayback` refuses them, and the web player gets

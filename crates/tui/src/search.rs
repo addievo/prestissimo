@@ -390,6 +390,19 @@ impl SearchState {
         })
     }
 
+    /// The section row `i` lies in (its header row included).
+    pub fn section_of(&self, i: usize) -> Option<Section> {
+        let mut at = i;
+        for p in self.layout().iter() {
+            let n = p.header as usize + p.len;
+            if at < n {
+                return Some(p.section);
+            }
+            at -= n;
+        }
+        None
+    }
+
     /// Where a section starts: its header row (or its first row when it has none).
     pub fn section_row(&self, section: Section) -> Option<usize> {
         let mut row = 0;
@@ -584,6 +597,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.catalog_search = Some(Box::new(search));
         // A query already in the box gets its Apple Music section on the next pass.
         self.search.dirty |= crate::online::searchable(&self.search.query);
+    }
+
+    /// The search section under the cursor.
+    pub fn search_cursor_section(&self) -> Option<Section> {
+        self.search.section_of(self.search.cursor.selected)
     }
 
     /// Whether search covers Apple Music's catalogue too (a catalogue search is hooked up).

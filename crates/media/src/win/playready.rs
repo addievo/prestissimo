@@ -1069,6 +1069,7 @@ pub(crate) mod tests {
             .map(|(_, _, media_type, protected)| StreamSpec {
                 media_type: media_type.clone(),
                 protected: *protected,
+                default_key_id: None,
             })
             .collect();
         let (source, feed) = create(specs, trust).unwrap();
