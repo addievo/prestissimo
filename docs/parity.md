@@ -45,7 +45,7 @@ checklist Prestissimo is built against. Status: **have**,
 | Find Your Mood | have (Home shows every shelf Apple's recommendations send, in Apple's order) |
 | New Releases for You | have (Home shows every shelf Apple's recommendations send, in Apple's order) |
 | Replay (yearly top music) | have (Home shows every shelf Apple's recommendations send, in Apple's order) |
-| Concerts near you | todo (needs a location setting: Apple's concert hub answers only for a location, a four-character geohash the web app takes from the browser, and answers HTTP 500 without one; Prestissimo has no location setting yet) |
+| Concerts near you | n/a (left out by choice: Apple answers only for a location, which a terminal player would have to ask for) |
 
 ## New (browse)
 
@@ -67,7 +67,7 @@ checklist Prestissimo is built against. Status: **have**,
 | Algorithmic stations (personal, discovery, artist and mood stations) | have (they play on endlessly: more songs are fetched before the queue runs out, Autoplay waits, the now-playing bar names the station; the queue becomes the station's songs when the first ones arrive, and what plays meanwhile plays on) |
 | Live Apple Music stations (Apple Music 1, Hits, Country, Chill and others) | have (heard 2026-12-13: Apple's radio key server licenses our PlayReady request, the stream plays live in real time and the playlist refreshes as it goes; the now-playing bar says LIVE, Space stops it and Space again joins it live) |
 | Radio show episodes | have (heard 2026-12-13: Enter plays an episode like a song, seekable, the episodes after it on its shelf following; it starts in about 2 s and plays in real time) |
-| Local and international broadcasters | todo (needs a second playback path in the engine: Apple answers a TuneIn `.pls` of TuneIn's own advert prerolls and then the broadcaster's plain AAC or MP3 over HTTP (Shoutcast, ICY metadata), no DRM, which the engine's PlayReady path does not take; the prerolls need handling too. Listed on Radio; Enter says they cannot be played yet) |
+| Local and international broadcasters | n/a (left out by choice: TuneIn's own streams, plain audio after TuneIn's adverts, outside Apple Music's own playback) |
 
 Live stations and episodes are not songs: `webPlayback` refuses them, and the web player gets
 them from `GET /v1/play/assets` (the station's play parameters, `keyFormat=web`): HLS of
@@ -101,7 +101,7 @@ are served: docs/radio.md.
 | Artist playlists, compilations, appears on | have (the artist page's shelves) |
 | Similar artists | have (the artist page's last shelf) |
 | Radio shows | have (the artist page's Radio Shows shelf; Enter opens the show's page of episodes) |
-| Upcoming concerts | todo (readable: the artist view `all-upcoming-concerts` gives each concert's name, dates and venue; not shown yet because the shelf contract has no concert item) |
+| Upcoming concerts, radio shows | have for radio shows (the artist page's radio shows shelf); concerts left out by choice |
 | Music videos | n/a (video) |
 
 ## Album and playlist pages
