@@ -855,6 +855,12 @@ pub(crate) fn save_token(path: &Path, token: &str) -> Result<()> {
 }
 
 fn open_apple_music() -> Result<()> {
+    open_url(APPLE_MUSIC_URL)
+}
+
+/// Opens `url` in the default browser through Windows itself (`ShellExecuteW`): no shell sits in
+/// between, so a link full of `%` and `&` arrives as it is.
+pub(crate) fn open_url(url: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::ffi::c_void;
@@ -870,7 +876,7 @@ fn open_apple_music() -> Result<()> {
             ) -> *mut c_void;
         }
         let operation: Vec<u16> = "open\0".encode_utf16().collect();
-        let url: Vec<u16> = format!("{APPLE_MUSIC_URL}\0").encode_utf16().collect();
+        let url: Vec<u16> = format!("{url}\0").encode_utf16().collect();
         // SAFETY: NUL-terminated strings that outlive the call; 1 is SW_SHOWNORMAL.
         let r = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
         if (r as isize) <= 32 {
@@ -880,7 +886,7 @@ fn open_apple_music() -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("xdg-open").arg(APPLE_MUSIC_URL).spawn().context("starting xdg-open")?;
+        std::process::Command::new("xdg-open").arg(url).spawn().context("starting xdg-open")?;
         Ok(())
     }
 }
@@ -1799,6 +1805,19 @@ pub(crate) enum Io<'a> {
     /// `input` is written to its standard input, which is then closed; output captured. How the
     /// secrets reach Wrangler.
     Input(&'a str),
+    /// Wrangler's sign-in, run with `--browser=false`: its output goes on to the terminal line by
+    /// line, and the sign-in link it prints is opened here with [`open_url`]. Wrangler's own
+    /// opener hands the link to Windows through a shell, which can mangle it: the browser then
+    /// says access was granted while Wrangler never hears back.
+    Login,
+}
+
+/// The Cloudflare sign-in link in a line of Wrangler's output, if there is one.
+pub(crate) fn login_link(line: &str) -> Option<&str> {
+    let at = line.find("https://dash.cloudflare.com/oauth2/")?;
+    let rest = &line[at..];
+    let end = rest.find(|c: char| c.is_whitespace() || c == '\u{1b}' || c == '"' || c == '\'').unwrap_or(rest.len());
+    Some(&rest[..end])
 }
 
 /// The programs `prestissimo connect claude-web` runs (fakes in tests: no real Wrangler, npm or prestissimo-relay
@@ -2082,8 +2101,9 @@ fn wrangler_ready(dir: &Path, npx: &Path, npm: &Path, programs: &dyn Programs, o
     let (ok, text) = programs.run(npx, &["wrangler", "whoami"], Some(dir), Io::Capture)?;
     if !signed_in(ok, &text) {
         writeln!(out, "Sign in to Cloudflare in the browser window that opens (you can create a free account there).")?;
+        writeln!(out, "If no window opens, or nothing happens here after you allow access, copy the link below into your browser.")?;
         out.flush()?;
-        let (ok, _) = programs.run(npx, &["wrangler", "login"], Some(dir), Io::Terminal)?;
+        let (ok, _) = programs.run(npx, &["wrangler", "login", "--browser=false"], Some(dir), Io::Login)?;
         let (still, text) = programs.run(npx, &["wrangler", "whoami"], Some(dir), Io::Capture)?;
         if !ok || !signed_in(still, &text) {
             bail!("The Cloudflare sign-in did not finish. Run `prestissimo connect claude-web` again to retry.");
@@ -2454,6 +2474,29 @@ impl Programs for SystemPrograms {
                 Ok((status.success(), String::new()))
             }
             Io::Capture => Ok(captured(cmd.stdin(Stdio::null()).output().with_context(|| format!("running {name}"))?)),
+            Io::Login => {
+                use std::io::BufRead;
+                let mut child = cmd.stdout(Stdio::piped()).spawn().with_context(|| format!("running {name}"))?;
+                let mut opened = false;
+                if let Some(stdout) = child.stdout.take() {
+                    let mut terminal = std::io::stdout();
+                    for line in std::io::BufReader::new(stdout).lines() {
+                        let Ok(line) = line else { break };
+                        let _ = writeln!(terminal, "{line}");
+                        let _ = terminal.flush();
+                        if !opened {
+                            if let Some(link) = login_link(&line) {
+                                opened = true;
+                                if let Err(e) = open_url(link) {
+                                    let _ = writeln!(terminal, "Could not open the browser ({e:#}): copy the link above into it.");
+                                }
+                            }
+                        }
+                    }
+                }
+                let status = child.wait().with_context(|| format!("running {name}"))?;
+                Ok((status.success(), String::new()))
+            }
             Io::Input(input) => {
                 let mut child =
                     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("running {name}"))?;
@@ -5005,6 +5048,7 @@ mod web_tests {
                 Io::Capture => ("capture", None),
                 Io::Terminal => ("terminal", None),
                 Io::Input(s) => ("input", Some(s.to_string())),
+                Io::Login => ("login", None),
             };
             self.calls.borrow_mut().push(Call {
                 program: name.clone(),
@@ -5024,7 +5068,7 @@ mod web_tests {
                     (true, "\u{1b}[1mGetting User settings...\u{1b}[0m\nYou are logged in with an OAuth Token, associated with the email jane@example.com.".into())
                 }
                 ("npx.cmd", ["wrangler", "whoami"]) => (true, "Getting User settings...\nYou are not authenticated. Please run `wrangler login`.".into()),
-                ("npx.cmd", ["wrangler", "login"]) => {
+                ("npx.cmd", ["wrangler", "login", "--browser=false"]) => {
                     self.signed_in.set(self.login_works);
                     (self.login_works, String::new())
                 }
@@ -5101,6 +5145,17 @@ mod web_tests {
     // -- the full setup ------------------------------------------------------------------------
 
     #[test]
+    fn the_sign_in_link_is_read_whole_out_of_wranglers_output() {
+        let link = "https://dash.cloudflare.com/oauth2/auth?response_type=code&client_id=54d11594-84e4-41aa-b438-e81b8fa78ee7&redirect_uri=http%3A%2F%2Flocalhost%3A8976%2Foauth%2Fcallback&scope=account%3Aread%20offline_access&state=a.b&code_challenge=x-y_z&code_challenge_method=S256";
+        assert_eq!(login_link(&format!("Visit this link to authenticate: {link}")), Some(link));
+        assert_eq!(login_link(&format!("Opening a link in your default browser: {link}")), Some(link));
+        assert_eq!(login_link(&format!("\u{1b}[2m{link}\u{1b}[0m")), Some(link), "colour codes are not part of it");
+        assert_eq!(login_link(&format!("  {link}  ")), Some(link));
+        assert_eq!(login_link("Attempting to login via OAuth..."), None);
+        assert_eq!(login_link("see https://developers.cloudflare.com/cf/"), None);
+    }
+
+    #[test]
     fn a_first_setup_signs_in_deploys_and_links_without_ever_showing_the_relay_secret() {
         let temp = Temp::new("first");
         let places = installed(&temp);
@@ -5116,7 +5171,7 @@ mod web_tests {
             [
                 "npm.cmd ci --no-audit --no-fund".to_string(),
                 "npx.cmd wrangler whoami".into(),
-                "npx.cmd wrangler login".into(),
+                "npx.cmd wrangler login --browser=false".into(),
                 "npx.cmd wrangler whoami".into(),
                 format!("npx.cmd wrangler secret put APPROVAL_CODE --name {worker}"),
                 format!("npx.cmd wrangler secret put RELAY_SECRET --name {worker}"),
@@ -5132,7 +5187,8 @@ mod web_tests {
             }
         }
         assert_eq!(calls[0].io, "terminal", "npm shows its progress");
-        assert_eq!(calls[2].io, "terminal", "the sign-in talks to the user");
+        assert_eq!(calls[2].io, "login", "the sign-in talks to the user, and the link is opened by prestissimo");
+        assert_eq!(calls[2].args, ["wrangler", "login", "--browser=false"], "Wrangler does not open the link itself");
 
         // The secrets went to Wrangler on its input, and are what relay.json holds.
         assert_eq!(programs.input_for("RELAY_SECRET"), file.relay_secret);
